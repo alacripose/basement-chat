@@ -1,0 +1,14 @@
+[Unit]
+Description=Publish basement.local for the basement-chat certificate name
+Documentation=file:///srv/basement-chat/deploy/basement-name.service
+After=avahi-daemon.service network-online.target
+Wants=avahi-daemon.service network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/avahi-publish-address -R basement.local 192.168.0.15
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
