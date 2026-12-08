@@ -16,6 +16,14 @@ const attachmentDrop = document.getElementById('attachment-drop');
 let busy = false;
 let modelName = '';
 let pendingImage = '';
+const painted = new Set();
+
+// A tool row is the harness acting, not something the model said: it is drawn as one monospace line with
+// the operation and its exit state, so a tool loop is visible on the page instead of hidden behind a spinner.
+function actLine(text) {
+  const line = String(text).split('\n')[0];
+  return line.length > 220 ? line.slice(0, 220) + '…' : line;
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -44,6 +52,7 @@ function bubble(role, text, at, model, picture) {
   // message a page adds after load is held to the same rule as the ones in the markup.
   const row = el('article', 'msg ' + role + ' surface');
   row.dataset.contour = 'card';
+  painted.add(at + '|' + role + '|' + String(text).slice(0, 40));
   if (picture) {
     const shot = el('div', 'shot surface');
     shot.dataset.contour = 'card';
@@ -54,7 +63,8 @@ function bubble(role, text, at, model, picture) {
     row.appendChild(shot);
   }
   const body = el('div', 'body');
-  if (role === 'assistant') body.appendChild(render(text));
+  if (role === 'tool') body.textContent = actLine(text);
+  else if (role === 'assistant') body.appendChild(render(text));
   else body.textContent = text;
   row.appendChild(body);
   const stamp = [];
@@ -134,10 +144,27 @@ async function history() {
   if (!response.ok) throw new Error('history ' + response.status);
   const data = await readJson(response);
   log.innerHTML = '';
+  painted.clear();
   for (const message of data.messages || []) {
     bubble(message.role, message.content, message.at, message.model);
   }
   scroll();
+}
+
+// While a request is open the server is executing tools. This paints each newly stored row as it lands,
+// so the page shows the work rather than one spinner for the whole tool loop.
+async function tail() {
+  const response = await fetch('/api/history', { cache: 'no-store' });
+  if (!response.ok) return;
+  const data = await readJson(response);
+  let added = false;
+  for (const message of data.messages || []) {
+    const key = message.at + '|' + message.role + '|' + String(message.content || '').slice(0, 40);
+    if (painted.has(key)) continue;
+    bubble(message.role, message.content, message.at, message.model);
+    added = true;
+  }
+  if (added) scroll();
 }
 
 async function sendText(text) {
@@ -152,6 +179,8 @@ async function sendText(text) {
   attachment.hidden = true;
   attachmentImg.removeAttribute('src');
   setBusy(true);
+  let delivered = false;
+  const watching = setInterval(function () { tail().catch(function () {}); }, 2500);
   try {
     const body = { text: clean };
     if (picture) body.image = picture;
@@ -171,10 +200,15 @@ async function sendText(text) {
       stateLine.textContent = data.model;
     }
     bubble('assistant', data.reply, data.at, data.model);
+    delivered = true;
     scroll();
   } catch (error) {
     systemLine('The request failed: ' + error.message);
   } finally {
+    clearInterval(watching);
+    // Only a delivered turn is re-read: a refused send keeps the bubble the person just typed, because
+    // the server stores nothing for it and a reload would erase the words they wrote.
+    if (delivered) await history().catch(function () {});
     setBusy(false);
     input.focus();
   }

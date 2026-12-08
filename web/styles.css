@@ -321,3 +321,21 @@ body[data-key="present"] .state { color: var(--gold); }
   .busy-square { animation: busy-breathe 1800ms ease-in-out infinite; }
 }
 @keyframes busy-breathe { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
+
+/* A tool row is the harness acting, not a message: one monospace line with a gold edge and no bubble, so the
+   act is visible in the conversation and the chat still reads as a conversation. */
+.msg.tool {
+  align-self: stretch;
+  padding: 3px 10px;
+  background: none;
+  border-left: 2px solid var(--gold);
+}
+.msg.tool .body {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.msg.tool .stamp { display: none; }
