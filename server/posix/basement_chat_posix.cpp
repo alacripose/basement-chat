@@ -1062,6 +1062,17 @@ static std::vector<std::string> history_rows(size_t limit) {
     return rows;
 }
 
+// A resend must not store the same turn twice (AP-FB-BC-002 Art. 4.4). The message list carries no client id,
+// so identity is the words: if the newest stored row is a user row with exactly this text, the previous attempt
+// is still the one that never landed and this send is its retry, not a second message.
+static bool repeats_pending_user_row(const std::string& text) {
+    std::vector<std::string> newest = history_rows(1);
+    if (newest.empty()) return false;
+    std::string role, content;
+    if (!json_field(newest[0], "role", role) || !json_field(newest[0], "content", content)) return false;
+    return role == "user" && content == text;
+}
+
 static void store_row(const char* role, const std::string& content,
                       const std::string& model = std::string(),
                       const std::string& request_id = std::string()) {
@@ -1570,6 +1581,51 @@ static std::string edit_file_replace(const std::string& path, const std::string&
     return "replaced 1 occurrence in " + path + " (" + std::to_string(bytes.size()) + " bytes)";
 }
 
+// ------------------------------------------------------------ the harness's own lifecycle (AP-FB-BC-002 Art. 2)
+// Every command the model asks for passes through here, so this is where the boundary is enforced rather than
+// merely described. A model turn may read this host, run ordinary work, and edit project files; it may not
+// restart, stop, replace or delete the application that is executing it, and it may not power the machine off.
+static bool names_harness(const std::string& command) {
+    return command.find("popit-basement-chat") != std::string::npos ||
+           command.find("basement-chat-posix") != std::string::npos ||
+           command.find("basement_chat_posix") != std::string::npos;
+}
+
+static bool mutating(const std::string& command) {
+    static const char* kVerbs[] = {"systemctl", "service ", "kill", "pkill", "killall", "rm ", "rm -",
+                                   "mv ", "install", "truncate", "dd ", "chmod", "chown", "unlink",
+                                   "sed -i", ">", "tee ", "truncate"};
+    for (const char* verb : kVerbs) {
+        if (command.find(verb) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// Empty means allowed. Non-empty is the sentence the model receives instead of an execution.
+static std::string lifecycle_refusal(const std::string& command) {
+    static const char* kPower[] = {"reboot", "shutdown", "poweroff", "halt", "init 0", "init 6"};
+    for (const char* word : kPower) {
+        if (command.find(word) != std::string::npos) {
+            return std::string("the machine's power state belongs to its owner, not to a model request");
+        }
+    }
+    if (names_harness(command) && mutating(command)) {
+        return std::string("this application owns its own lifecycle; a request inside it may not restart, "
+                           "stop, replace or delete it");
+    }
+    return std::string();
+}
+
+static std::string lifecycle_path_refusal(const std::string& path) {
+    if (path.find("/etc/systemd/system/") != std::string::npos) {
+        return std::string("the service unit is the owner's, not a request's");
+    }
+    if (path.find("basement-chat-posix") != std::string::npos) {
+        return std::string("the installed harness binary is the owner's, not a request's");
+    }
+    return std::string();
+}
+
 static std::string sh_run(const std::string& command, int& code) {
     std::string quoted = "'";
     for (char c : command) {
@@ -1603,6 +1659,24 @@ static std::string tool_call(const std::string& name, const std::string& args_js
     if (const Jv* r = args.get("replace"); r && r->t == 's') replace_text = r->s;
     int code = 0;
     std::string out;
+    // The boundary is checked before anything is executed, and the refusal is stored like any other outcome so
+    // an attempt to drop the harness is visible in the record instead of vanishing.
+    if (name == "sh" || name == "desktop") {
+        std::string refusal = lifecycle_refusal(command);
+        if (!refusal.empty()) {
+            out = "refused by the harness: " + refusal + "; the command was not executed";
+            record = "refused harness-lifecycle :: " + command.substr(0, 300) + " :: sha256:" + sha256_hex(out);
+            return out;
+        }
+    }
+    if (name == "write_file" || name == "edit_file") {
+        std::string refusal = lifecycle_path_refusal(path);
+        if (!refusal.empty()) {
+            out = "refused by the harness: " + refusal + "; nothing was written";
+            record = "refused harness-lifecycle :: " + path + " :: sha256:" + sha256_hex(out);
+            return out;
+        }
+    }
     if (name == "sh") {
         out = sh_run(command, code);
         record = "sh exit " + std::to_string(code) + " :: " + command.substr(0, 400);
@@ -1649,11 +1723,14 @@ static std::string tool_call(const std::string& name, const std::string& args_js
     return out.empty() ? std::string("(no output)") : out;
 }
 
+// AP-FB-BC-002 Art. 2: the harness owns its own lifecycle. This note used to print the exact rebuild and
+// restart incantation into every system prompt, which made the model a second owner of the service hosting it.
+// The source stays readable — the work is in the repository — but the unit and the installed binary are the
+// owner's to deploy, and the runner refuses commands that would stop, replace or delete the harness.
 static const char* kSelfEditNote =
-    "/srv/basement-chat/server/posix holds this harness's source; /etc/systemd/system/popit-basement-chat.service "
-    "its unit; /srv/basement-chat/basement-chat-posix its binary. Rebuilding is "
-    "g++ -O2 -std=c++17 -Wall -o /srv/basement-chat/basement-chat-posix.new *.cpp -lssl -lcrypto -lsqlite3 -pthread "
-    "then install and systemctl restart popit-basement-chat.";
+    "The harness owns its own lifecycle: restarting, stopping, replacing or deleting this service is refused, "
+    "because a request is not the owner of the application hosting it. Its source is under "
+    "/srv/basement-chat/server/posix to read and to work on as project code; the owner deploys it.";
 
 static std::string build_messages(const std::vector<std::string>& rows,
                                   const std::string& text,
@@ -1831,7 +1908,13 @@ static Reply handle_api_chat(const Request& request) {
                                     " cannot be opened; the history would not be kept, so the message is refused");
         return reply;
     }
-    std::string messages = build_messages(history_rows(24), text, image);
+    // The words are stored before the model is asked, not after it answers. A request that dies with its
+    // connection, is refused by the provider, or is answered after the page has gone must not erase what the
+    // person typed (AP-FB-BC-002 Art. 4.3). The rows for the prompt are read first, so this turn's own user line
+    // is not also injected twice.
+    std::vector<std::string> rows_for_model = history_rows(24);
+    if (!repeats_pending_user_row(text)) store_row("user", text);
+    std::string messages = build_messages(rows_for_model, text, image);
     // The free TokenRouter route admits a request only while its cache-aware engine has room: a cold request
     // under load is refused with 429 "cache-only admission rejected ...", and the same model answers 200 a
     // moment later. Three attempts ride that out; the request stays open, so the page stays pending.
@@ -1954,7 +2037,6 @@ static Reply handle_api_chat(const Request& request) {
     // is dropped in the echo), and storing that echo made a stored row claim a model nobody asked for.
     model = kModel;
     json_field(upstream_body, "id", request_id);
-    store_row("user", text);
     store_row("assistant", content, model, request_id);
     // The same turn lands in two memory planes as well as the message list: working memory holds the
     // objective being pursued, episodic memory what happened and how it turned out.

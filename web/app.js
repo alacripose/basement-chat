@@ -238,12 +238,20 @@ async function sendText(text) {
     if (data.model) {
       modelName = data.model;
       stateLine.textContent = data.model;
+    } else if (stateLine.textContent === 'connection lost') {
+      stateLine.textContent = modelName || 'ready';
     }
     bubble('assistant', data.reply, data.at, data.model);
     delivered = true;
     scroll();
   } catch (error) {
-    systemLine('The request failed: ' + error.message);
+    // A turn that never got an answer is a contained request failure, not the end of the session: the server
+    // has already stored the words, and putting them back in the box makes the next send one key rather than a
+    // retyped message. The session, the conversation and any active assignment are untouched (AP-FB-BC-002
+    // Art. 4.3, 4.6).
+    if (!input.value.trim()) input.value = clean;
+    systemLine('The request did not get an answer: ' + error.message + '. Your words are kept — send again.');
+    stateLine.textContent = 'connection lost';
   } finally {
     clearInterval(watching);
     clearInterval(streaming);

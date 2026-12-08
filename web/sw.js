@@ -7,7 +7,7 @@
 // v6: app.js no longer states "no model key" from a boot-time health flag, and a chat reply now names the
 // model the token asks for. The version string changes so a phone holding v5 drops the old shell instead of
 // keeping a label that was already wrong.
-const SHELL = 'basement-chat-v6';
+const SHELL = 'basement-chat-v7';
 const FILES = ['/', '/styles.css', '/app.js', '/icon.svg', '/manifest.webmanifest'];
 const UNCACHED = ['/install', '/install.js', '/install.css', '/contour-boot.js', '/identity.json', '/health', '/basement-chat.cer', '/ca.cer'];
 
