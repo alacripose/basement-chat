@@ -85,6 +85,9 @@ function setBusy(value) {
   send.disabled = value;
   input.disabled = value;
   send.textContent = value ? 'Thinking' : 'Send';
+  send.setAttribute('aria-busy', value ? 'true' : 'false');
+  const line = document.getElementById('busy');
+  if (line) line.hidden = !value;
 }
 
 async function readJson(response) {

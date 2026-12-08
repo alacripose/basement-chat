@@ -28,6 +28,9 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <sqlite3.h>
+
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -292,40 +295,153 @@ static bool parse_request(const std::string& head, Request& request) {
     return true;
 }
 
-static std::string history_path() { return g_data + "/chat.jsonl"; }
 static std::string key_path() { return g_secret + "/tokenrouter.key"; }
 
-static std::string read_key() {
-    std::string key;
-    if (!read_file(key_path(), key)) return "";
-    return trim(key);
+// ---------------------------------------------------------------- the store
+// The history lives in SQLite on this host. An append-only file is a log, not a store: it cannot answer
+// "the last N rows" without reading every byte, and clearing it deletes evidence instead of a table.
+// The database sits beside the certificate in the same data directory, and the old log is imported once.
+static std::string db_path() { return g_data + "/chat.db"; }
+
+static sqlite3* db_open() {
+    sqlite3* db = nullptr;
+    if (sqlite3_open(db_path().c_str(), &db) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return nullptr;
+    }
+    sqlite3_busy_timeout(db, 4000);
+    return db;
+}
+
+static const char* kSchema =
+    "CREATE TABLE IF NOT EXISTS messages ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, role TEXT NOT NULL,"
+    "content TEXT NOT NULL, model TEXT, request_id TEXT);"
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
+
+static bool exec(sqlite3* db, const char* sql) {
+    return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+}
+
+// The old chat.jsonl is evidence of what was written before the store existed, so it is copied in once
+// and then set aside under a name the door never touches again.
+static void import_legacy_log(sqlite3* db) {
+    sqlite3_stmt* check = nullptr;
+    bool done = false;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='legacy_imported'", -1, &check, nullptr) == SQLITE_OK) {
+        done = sqlite3_step(check) == SQLITE_ROW;
+        sqlite3_finalize(check);
+    }
+    if (done) return;
+    std::string bytes;
+    std::string legacy = g_data + "/chat.jsonl";
+    if (read_file(legacy, bytes)) {
+        sqlite3_stmt* insert = nullptr;
+        if (sqlite3_prepare_v2(db, "INSERT INTO messages(at, role, content, model, request_id)"
+                                   " VALUES(?,?,?,?,?)", -1, &insert, nullptr) == SQLITE_OK) {
+            size_t start = 0;
+            while (start < bytes.size()) {
+                size_t end = bytes.find('\n', start);
+                if (end == std::string::npos) end = bytes.size();
+                std::string line = trim(bytes.substr(start, end - start));
+                start = end + 1;
+                if (line.empty() || line.front() != '{') continue;
+                std::string at, role, content, model, request_id;
+                if (!json_field(line, "role", role) || !json_field(line, "content", content)) continue;
+                json_field(line, "at", at);
+                json_field(line, "model", model);
+                json_field(line, "request_id", request_id);
+                if (at.empty()) at = utc_iso();
+                sqlite3_bind_text(insert, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(insert, 2, role.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(insert, 3, content.c_str(), -1, SQLITE_TRANSIENT);
+                if (model.empty()) sqlite3_bind_null(insert, 4);
+                else sqlite3_bind_text(insert, 4, model.c_str(), -1, SQLITE_TRANSIENT);
+                if (request_id.empty()) sqlite3_bind_null(insert, 5);
+                else sqlite3_bind_text(insert, 5, request_id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(insert);
+                sqlite3_reset(insert);
+            }
+            sqlite3_finalize(insert);
+        }
+        std::rename(legacy.c_str(), (legacy + ".imported").c_str());
+    }
+    exec(db, "INSERT OR REPLACE INTO meta(key, value) VALUES('legacy_imported', datetime('now'))");
+}
+
+static bool store_init() {
+    sqlite3* db = db_open();
+    if (!db) {
+        std::fprintf(stderr, "store: cannot open %s\n", db_path().c_str());
+        return false;
+    }
+    bool held = exec(db, kSchema);
+    if (held) import_legacy_log(db);
+    sqlite3_close(db);
+    return held;
 }
 
 static std::vector<std::string> history_rows(size_t limit) {
-    std::string bytes;
     std::vector<std::string> rows;
-    if (!read_file(history_path(), bytes)) return rows;
-    size_t start = 0;
-    while (start < bytes.size()) {
-        size_t end = bytes.find('\n', start);
-        if (end == std::string::npos) end = bytes.size();
-        std::string line = trim(bytes.substr(start, end - start));
-        if (!line.empty() && line.front() == '{') rows.push_back(line);
-        start = end + 1;
+    sqlite3* db = db_open();
+    if (!db) return rows;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT at, role, content, model, request_id FROM messages"
+                               " ORDER BY id DESC LIMIT ?", -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(limit));
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            auto text = [&](int column) -> std::string {
+                const unsigned char* value = sqlite3_column_text(stmt, column);
+                return value ? std::string(reinterpret_cast<const char*>(value)) : std::string();
+            };
+            std::string row = "{\"at\":\"" + json_escape(text(0)) + "\",\"role\":\"" +
+                              json_escape(text(1)) + "\",\"content\":\"" + json_escape(text(2)) + "\"";
+            std::string model = text(3), request_id = text(4);
+            if (!model.empty()) row += ",\"model\":\"" + json_escape(model) + "\"";
+            if (!request_id.empty()) row += ",\"request_id\":\"" + json_escape(request_id) + "\"";
+            row += "}";
+            rows.push_back(row);
+        }
+        sqlite3_finalize(stmt);
     }
-    if (rows.size() > limit) rows.erase(rows.begin(), rows.end() - static_cast<long>(limit));
+    sqlite3_close(db);
+    std::reverse(rows.begin(), rows.end());
     return rows;
 }
 
 static void store_row(const char* role, const std::string& content,
                       const std::string& model = std::string(),
                       const std::string& request_id = std::string()) {
-    std::string line = "{\"at\":\"" + utc_iso() + "\",\"role\":\"" + role + "\",\"content\":\"" +
-                       json_escape(content) + "\"";
-    if (!model.empty()) line += ",\"model\":\"" + json_escape(model) + "\"";
-    if (!request_id.empty()) line += ",\"request_id\":\"" + json_escape(request_id) + "\"";
-    line += "}\n";
-    append_file(history_path(), line);
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "INSERT INTO messages(at, role, content, model, request_id)"
+                               " VALUES(?,?,?,?,?)", -1, &stmt, nullptr) == SQLITE_OK) {
+        std::string at = utc_iso();
+        sqlite3_bind_text(stmt, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, role, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, content.c_str(), -1, SQLITE_TRANSIENT);
+        if (model.empty()) sqlite3_bind_null(stmt, 4);
+        else sqlite3_bind_text(stmt, 4, model.c_str(), -1, SQLITE_TRANSIENT);
+        if (request_id.empty()) sqlite3_bind_null(stmt, 5);
+        else sqlite3_bind_text(stmt, 5, request_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+}
+
+static void store_clear() {
+    sqlite3* db = db_open();
+    if (!db) return;
+    exec(db, "DELETE FROM messages");
+    sqlite3_close(db);
+}
+
+static std::string read_key() {
+    std::string key;
+    if (!read_file(key_path(), key)) return "";
+    return trim(key);
 }
 
 // ---------------------------------------------------------------- upstream, over OpenSSL
@@ -498,6 +614,13 @@ static Reply handle_api_chat(const Request& request) {
     std::string upstream_body;
     int upstream_status = 0;
     std::string failure;
+    if (!store_init()) {
+        reply.status = 503;
+        reply.body = json_error("store-unavailable",
+                                std::string("the SQLite store at ") + db_path() +
+                                    " cannot be opened; the history would not be kept, so the message is refused");
+        return reply;
+    }
     std::string payload = build_upstream_body(history_rows(24), text, image);
     if (!deepseek_call(key, payload, upstream_body, upstream_status, failure)) {
         reply.status = 502;
@@ -591,7 +714,7 @@ static Reply route(const Request& request) {
             reply.body = json_error("clear-not-confirmed", "send {\"confirm\":\"clear\"}");
             return reply;
         }
-        unlink(history_path().c_str());
+        store_clear();
         reply.body = "{\"cleared\":true}";
         return reply;
     }
@@ -769,6 +892,8 @@ int main(int argc, char** argv) {
     if (read_file(g_data + "/identity.blake3", pinned)) g_blake3 = trim(pinned);
     if (!make_tls(error)) { printf("refused: %s\n", error.c_str()); return 1; }
 
+    bool store_held = store_init();
+
     std::string bind_error;
     int listener = listen_on(host, port, bind_error);
     if (listener < 0) { printf("refused: %s\n", bind_error.c_str()); return 1; }
@@ -779,6 +904,7 @@ int main(int argc, char** argv) {
     printf("  identity   sha256 %s\n", g_fingerprint.c_str());
     printf("  identity   %s\n", g_blake3.c_str());
     printf("  key        %s\n", read_key().empty() ? "absent" : "present");
+    printf("  store      %s (%s)\n", store_held ? "sqlite" : "refused", db_path().c_str());
     printf("  reference  the Windows binary is server/basement_chat.cpp and is not this service\n");
     fflush(stdout);
 

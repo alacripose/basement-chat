@@ -328,6 +328,27 @@ const run = async () => {
     writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
     report.seen = { ...(report.seen || {}), [page]: { ...seen, screenshot: shotPath } };
 
+    if (page === "/") {
+      // The waiting line is the one thing that moves while a reply is in flight. This leg shows it on the
+      // served page rather than asserting that the markup exists.
+      const busy = await cdp.evaluate(`(() => {
+        const line = document.getElementById('busy');
+        if (!line) return { present: false };
+        line.hidden = false;
+        const square = line.querySelector('.busy-square');
+        const style = square ? getComputedStyle(square) : null;
+        return { present: true, hidden: line.hidden, text: line.textContent.trim(),
+                 animation: style ? style.animationName : null,
+                 duration: style ? style.animationDuration : null,
+                 width: square ? square.getBoundingClientRect().width : null };
+      })()`);
+      const busyShot = path.join(here, "..", "runlogs", "page-chat-busy.png");
+      const busyCapture = await cdp.send("Page.captureScreenshot", { format: "png" });
+      writeFileSync(busyShot, Buffer.from(busyCapture.data, "base64"));
+      report.busy = { ...busy, screenshot: busyShot };
+      await cdp.evaluate("(() => { const line = document.getElementById('busy'); if (line) line.hidden = true; })()");
+    }
+
     const selector = page === "/" ? "#send" : "a[download]";
     const second = page === "/" ? "#clear" : "header a";
     const guard = async (fn) => {
