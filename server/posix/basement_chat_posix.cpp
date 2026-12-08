@@ -53,6 +53,12 @@ static const char* kUpstreamPath = "/v1/chat/completions";
 static int g_upstream_port = 443;
 
 static std::string g_web, g_data, g_secret, g_origin, g_address;
+// The civilian contract the assistant is given, carried whole from the family registers (see
+// deploy/build-contract.sh). It is sent as the system message on every request, and its digest is what
+// /health reports, so the contract in force is a measured value rather than a claim.
+static std::string g_contract;      // the path the service was started with
+static std::string g_contract_text; // its bytes, carried whole as the system message
+static std::string g_contract_sha256 = "absent";
 static std::string g_fingerprint = "unavailable", g_blake3 = "unavailable", g_cert_file;
 static bool g_selftest = false;
 static SSL_CTX* g_tls = nullptr;
@@ -318,11 +324,38 @@ static sqlite3* db_open() {
     return db;
 }
 
+// The acceptance contract (secure_shell_v2 SECURE-SHELL-V2-CUA-CIVILIAN-ACCEPTANCE.md §2) requires a stable
+// AgentId on every action record and an artifact digest per event. A message is this assistant's event, so the
+// row carries both: the identity outlives the process, and the digest is what an auditor recomputes.
 static const char* kSchema =
+    "CREATE TABLE IF NOT EXISTS identity (agent_id TEXT PRIMARY KEY, created_at TEXT NOT NULL,"
+    "origin TEXT, model TEXT);"
     "CREATE TABLE IF NOT EXISTS messages ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, role TEXT NOT NULL,"
-    "content TEXT NOT NULL, model TEXT, request_id TEXT);"
+    "content TEXT NOT NULL, model TEXT, request_id TEXT, agent_id TEXT, digest TEXT);"
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
+
+// The agent id is derived from the certificate this service already serves, so it is one identity across
+// restarts, model changes and store rebuilds rather than a name invented per run.
+static std::string agent_id() {
+    std::string id = "basement-chat:";
+    if (g_fingerprint.size() >= 16) id += g_fingerprint.substr(0, 16);
+    else id += "unavailable";
+    return id;
+}
+
+static void ensure_identity(sqlite3* db) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO identity(agent_id, created_at, origin, model)"
+                               " VALUES(?,?,?,?)", -1, &stmt, nullptr) != SQLITE_OK) return;
+    std::string id = agent_id(), at = utc_iso();
+    sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, at.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, g_origin.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, kModel, -1, SQLITE_TRANSIENT);
+    sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+}
 
 static bool exec(sqlite3* db, const char* sql) {
     return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
@@ -381,7 +414,13 @@ static bool store_init() {
         return false;
     }
     bool held = exec(db, kSchema);
-    if (held) import_legacy_log(db);
+    if (held) {
+        // An older store predates these two columns; adding them keeps its rows.
+        exec(db, "ALTER TABLE messages ADD COLUMN agent_id TEXT");
+        exec(db, "ALTER TABLE messages ADD COLUMN digest TEXT");
+        ensure_identity(db);
+        import_legacy_log(db);
+    }
     sqlite3_close(db);
     return held;
 }
@@ -420,9 +459,12 @@ static void store_row(const char* role, const std::string& content,
     sqlite3* db = db_open();
     if (!db) return;
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, "INSERT INTO messages(at, role, content, model, request_id)"
-                               " VALUES(?,?,?,?,?)", -1, &stmt, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "INSERT INTO messages(at, role, content, model, request_id, agent_id, digest)"
+                               " VALUES(?,?,?,?,?,?,?)", -1, &stmt, nullptr) == SQLITE_OK) {
         std::string at = utc_iso();
+        std::string id = agent_id();
+        std::string digest = "sha256:" + sha256_hex(at + "|" + role + "|" + content + "|" + model + "|" +
+                                                    request_id + "|" + id);
         sqlite3_bind_text(stmt, 1, at.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, role, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 3, content.c_str(), -1, SQLITE_TRANSIENT);
@@ -430,6 +472,8 @@ static void store_row(const char* role, const std::string& content,
         else sqlite3_bind_text(stmt, 4, model.c_str(), -1, SQLITE_TRANSIENT);
         if (request_id.empty()) sqlite3_bind_null(stmt, 5);
         else sqlite3_bind_text(stmt, 5, request_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 6, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 7, digest.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_step(stmt);
         sqlite3_finalize(stmt);
     }
@@ -554,6 +598,10 @@ static std::string build_upstream_body(const std::vector<std::string>& rows,
     std::string body = "{\"model\":\"" + std::string(kModel) +
                        "\",\"stream\":false,\"max_tokens\":1200,\"messages\":[";
     bool first = true;
+    if (!g_contract_text.empty()) {
+        body += "{\"role\":\"system\",\"content\":\"" + json_escape(g_contract_text) + "\"}";
+        first = false;
+    }
     size_t used = 0;
     for (const std::string& row : rows) {
         std::string role, content;
@@ -699,7 +747,9 @@ static Reply route(const Request& request) {
                      "\",\"transport\":\"openssl-tls\",\"provider\":\"tokenrouter\","
                      "\"model\":\"" + kModel + "\",\"key\":" +
                      (read_key().empty() ? "false" : "true") + ",\"chats\":" +
-                     std::to_string(g_chats.load()) + "}";
+                     std::to_string(g_chats.load()) + ",\"agent\":\"" + agent_id() +
+                     "\",\"contract_sha256\":\"" + g_contract_sha256 + "\",\"contract_bytes\":" +
+                     std::to_string(g_contract_text.size()) + "}";
         return reply;
     }
     if (request.method == "GET" && request.path == "/identity.json") {
@@ -904,6 +954,7 @@ int main(int argc, char** argv) {
         else if (argument == "--data" && i + 1 < argc) g_data = argv[++i];
         else if (argument == "--secret" && i + 1 < argc) g_secret = argv[++i];
         else if (argument == "--origin" && i + 1 < argc) g_origin = argv[++i];
+        else if (argument == "--contract" && i + 1 < argc) g_contract = argv[++i];
         else if (argument == "--selftest") g_selftest = true;
         else {
             printf("usage: basement-chat-posix [--host <ipv4>] [--port <n>] "
@@ -917,6 +968,19 @@ int main(int argc, char** argv) {
     }
     if (g_origin.empty()) g_origin = "https://" + host + ":" + std::to_string(port);
     g_cert_file = g_data + "/basement-chat.cer";
+
+    // The contract text is carried whole, once here, and its digest names it in /health: the contract in
+    // force is a measured value, not a claim about a flag. A contract path that cannot be read is refused
+    // by name rather than starting a service that quietly answers with no contract at all.
+    if (!g_contract.empty()) {
+        std::string bytes;
+        if (!read_file(g_contract, bytes)) {
+            printf("refused: contract-unreadable %s\n", g_contract.c_str());
+            return 1;
+        }
+        g_contract_text = bytes;
+        g_contract_sha256 = sha256_hex(bytes);
+    }
 
     std::string error, der;
     if (!load_identity(der, error)) { printf("refused: %s\n", error.c_str()); return 1; }
