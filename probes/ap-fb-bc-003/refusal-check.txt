@@ -1,0 +1,10 @@
+The lifecycle boundary still refuses a real teardown, and no longer refuses a read that mentions `>=`.
+Run 2026-12-08 on the Debian host against the installed harness (binary sha256 749d8b78…70e64e9).
+
+PASS  a read that mentions >= is allowed
+PASS  the read returned source lines
+PASS  a real teardown is still refused
+PASS  an unquoted redirection into the harness name is still refused
+
+4 passed, 0 failed
+PROBE_EXIT=0

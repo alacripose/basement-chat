@@ -12,8 +12,12 @@ const fileInput = document.getElementById('file');
 const attachment = document.getElementById('attachment');
 const attachmentImg = document.getElementById('attachment-img');
 const attachmentDrop = document.getElementById('attachment-drop');
+const soundButton = document.getElementById('sound');
 
 let busy = false;
+let lastEventSeq = 0;
+let audioWarned = false;
+const eventMarks = new Set();
 let modelName = '';
 let pendingImage = '';
 const painted = new Set();
@@ -131,6 +135,151 @@ function setBusy(value) {
   if (value) scroll();
 }
 
+// AP-FB-BC-003 Art. 6: one audible event per tool call. The tones are generated with the Web Audio API in this
+// page, so there is no third-party package, no asset to license, and nothing that can be reported as installed
+// while it does not play. The call returns what actually happened, and the page stores that in the event row.
+const SOUND_KEY = 'basement-chat-sound-v1';
+let soundOn = localStorage.getItem(SOUND_KEY) !== 'off';
+let audioCtx = null;
+
+const TONES = {
+  invoke: [[880, 0.05, 0]],
+  done: [[660, 0.06, 0], [990, 0.07, 0.08]],
+  fail: [[330, 0.12, 0], [220, 0.16, 0.13]],
+  recover: [[520, 0.07, 0], [700, 0.09, 0.10]],
+  interrupt: [[240, 0.2, 0]]
+};
+
+function audioOpen() {
+  if (audioCtx) return audioCtx;
+  const C = window.AudioContext || window.webkitAudioContext;
+  if (!C) return null;
+  try { audioCtx = new C(); } catch (error) { return null; }
+  return audioCtx;
+}
+
+async function chime(kind) {
+  if (!soundOn) return 'off';
+  const ctx = audioOpen();
+  if (!ctx) return 'unavailable';
+  if (ctx.state === 'suspended') {
+    try { await ctx.resume(); } catch (error) { return 'blocked'; }
+  }
+  if (ctx.state !== 'running') return 'blocked';
+  const now = ctx.currentTime;
+  for (const tone of TONES[kind] || TONES.invoke) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = tone[0];
+    gain.gain.setValueAtTime(0.0001, now + tone[2]);
+    gain.gain.exponentialRampToValueAtTime(0.18, now + tone[2] + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + tone[2] + tone[1]);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now + tone[2]);
+    osc.stop(now + tone[2] + tone[1] + 0.03);
+  }
+  return 'played';
+}
+
+function soundLabel() {
+  if (!soundButton) return;
+  soundButton.textContent = soundOn ? 'Sound' : 'Muted';
+  soundButton.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+  soundButton.title = soundOn ? 'One chime for every tool call' : 'Sounds off — your choice, not a failure';
+}
+
+async function reportAudio(id, status, reason) {
+  try {
+    await fetch('/api/event/' + encodeURIComponent(id) + '/audio', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: status, reason: reason || '' })
+    });
+  } catch (error) { /* the event keeps 'pending'; nothing is claimed */ }
+}
+
+function soundNotice(status) {
+  if (audioWarned) return;
+  audioWarned = true;
+  systemLine('The browser did not play the sound (' + status + '). Tap this page once, or turn Sound off so it is not a failure.', 'audio-' + status, 'quiet');
+}
+
+// A truthful state word (Art. 2.6). A turn that has not changed its row for a long time is reported as unknown
+// activity, not as working, because this page has no evidence that work is still happening.
+function turnWord(row) {
+  if (row.state === 'running') {
+    const age = row.updated_at ? (Date.now() - Date.parse(row.updated_at)) / 1000 : null;
+    if (age !== null && age > 150) return 'state unknown — no activity for ' + Math.round(age) + 's';
+    if (row.phase === 'tool') return 'executing a tool';
+    if (row.phase === 'model') return 'generating';
+    if (row.phase === 'recovering') return 'recovering';
+    return 'working';
+  }
+  if (row.state === 'failed') return 'turn failed';
+  return 'ready';
+}
+
+function mark(key) {
+  if (eventMarks.has(key)) return false;
+  eventMarks.add(key);
+  return true;
+}
+
+// The tool-call event is the page's live view: the model's own sentence before the call, the call, what it
+// returned, and the model's sentence after it. Each call has its own row and its own chime.
+async function paintEvents(turn) {
+  const response = await fetch('/api/events?after=' + lastEventSeq +
+    (turn ? '&turn=' + encodeURIComponent(turn) : ''), { cache: 'no-store' });
+  if (!response.ok) return false;
+  const data = await readJson(response);
+  for (const event of data.events || []) {
+    if (event.seq > lastEventSeq) lastEventSeq = event.seq;
+    const who = event.agent === 'basement-chat-deepseek' ? 'DeepSeek' : event.agent;
+    if (mark('pre|' + event.id) && !event.pre) {
+      systemLine(who + ' started ' + event.tool + ' without a sentence before it.', 'prose-absent', 'quiet');
+    }
+    if (event.pre && mark('text|' + event.at + '|' + event.pre.slice(0, 60))) {
+      bubble('assistant', event.pre, event.at, null);
+    }
+    if (mark('call|' + event.id)) {
+      bubble('tool', who + ' · ' + event.tool + ' · ' + actLine(event.args || ''), event.at, null);
+      chime('invoke').then(function (status) {
+        reportAudio(event.id, status, status === 'played' ? '' : 'invocation chime');
+        if (status === 'blocked' || status === 'unavailable') soundNotice(status);
+      });
+    }
+    if (event.status !== 'running' && mark('settle|' + event.id)) {
+      if (event.status === 'held') {
+        bubble('tool', '→ ' + actLine(event.result || 'no output'), event.at, null);
+        chime('done');
+      } else if (event.status === 'unknown') {
+        systemLine('Outcome unknown: ' + event.tool + ' — ' + (event.recovery || 'the harness has no record of how it ended'), 'unknown', 'refused');
+        chime('interrupt');
+      } else {
+        systemLine('Tool failed: ' + actLine(event.result || event.status), event.status, 'refused');
+        chime('fail');
+      }
+    }
+    if (event.post && mark('text|' + event.at + '|' + event.post.slice(0, 60))) {
+      bubble('assistant', event.post, event.at, null);
+    }
+  }
+  return true;
+}
+
+// On boot the page reads the newest sequence number without painting old events: the store's own rows are
+// already in the history, and a second copy would be a second account of the same call.
+async function eventCatchUp() {
+  try {
+    const response = await fetch('/api/events?limit=200', { cache: 'no-store' });
+    if (!response.ok) return;
+    const data = await readJson(response);
+    for (const event of data.events || []) lastEventSeq = Math.max(lastEventSeq, event.seq);
+  } catch (error) { /* a later poll will carry it */ }
+}
+
 async function readJson(response) {
   const text = await response.text();
   try { return JSON.parse(text); } catch (error) { return { detail: text.slice(0, 400) }; }
@@ -177,6 +326,7 @@ async function history() {
   log.innerHTML = '';
   liveNode = null;
   painted.clear();
+  eventMarks.clear();
   for (const message of data.messages || []) {
     bubble(message.role, message.content, message.at, message.model);
   }
@@ -262,8 +412,9 @@ async function followTurn(id) {
       acknowledged = true;
       misses = 0;
       if (row.state === 'running') {
-        stateLine.textContent = 'working';
+        stateLine.textContent = turnWord(row);
         if (row.text) livePaint(row.text);
+        await paintEvents(id).catch(function () {});
         await sleep(700);
         continue;
       }
@@ -271,7 +422,8 @@ async function followTurn(id) {
       return row;
     } catch (error) {
       misses += 1;
-      stateLine.textContent = 'reconnecting';
+      stateLine.textContent = 'disconnected — retrying (' + misses + ')';
+      if (misses === 1) chime('interrupt');
       if (!acknowledged && misses >= 8) return { state: 'unreachable', error: error.message };
       await sleep(Math.min(6000, 800 * misses));
     }
@@ -292,11 +444,12 @@ async function sendText(text) {
   setBusy(true);
   let delivered = false;
   const turn = turnId();
-  const watching = setInterval(function () { tail().catch(function () {}); }, 2500);
+  const watching = setInterval(function () { paintEvents(turn).catch(function () {}); }, 900);
   try {
     const body = { text: clean, turn: turn };
     if (picture) body.image = picture;
     const accepted = await submitTurn(body);
+    if (accepted.state === 'running') await paintEvents(turn).catch(function () {});
     const row = accepted.state === 'running' ? await followTurn(turn) : accepted;
     if (row.state === 'done') {
       modelName = row.model || modelName;
@@ -345,6 +498,21 @@ async function resumeTurn() {
   }
   setBusy(false);
 }
+
+// The browser only allows sound after one gesture. This is that gesture, and the choice is kept on the device.
+if (soundButton) {
+  soundLabel();
+  soundButton.addEventListener('click', function () {
+    soundOn = !soundOn;
+    localStorage.setItem(SOUND_KEY, soundOn ? 'on' : 'off');
+    soundLabel();
+    if (soundOn) chime('recover').then(function (status) { if (status === 'blocked') soundNotice('blocked'); });
+  });
+}
+
+document.addEventListener('pointerdown', function () {
+  if (soundOn) audioOpen();
+}, { once: true });
 
 form.addEventListener('submit', function (event) {
   event.preventDefault();
@@ -420,6 +588,8 @@ async function boot() {
     // a send for that reason: a health flag read once at boot is not evidence, and painting "no model key" from
     // it told the owner his key was gone while every request was working.
     stateLine.textContent = modelName || 'model unknown';
+    soundLabel();
+    await eventCatchUp();
     // A missing key is a state of the header, not a sentence in the log: printing it here would put a second
     // refusal on the page for the first send, which is the same action it is reporting.
     resumeTurn();

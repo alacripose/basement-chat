@@ -314,7 +314,7 @@ static bool make_tls(std::string& error) {
 }
 
 // ---------------------------------------------------------------- request/response
-struct Request { std::string method, path, body; };
+struct Request { std::string method, path, query, body; };
 struct Reply { int status = 200; std::string type = "application/json; charset=utf-8"; std::string body; bool no_store = true; std::string extra; };
 
 static const char* reason_for(int status) {
@@ -339,7 +339,10 @@ static bool parse_request(const std::string& head, Request& request) {
     if (second == std::string::npos) return false;
     request.path = head.substr(space + 1, second - space - 1);
     size_t query = request.path.find('?');
-    if (query != std::string::npos) request.path.resize(query);
+    if (query != std::string::npos) {
+        request.query = request.path.substr(query + 1);
+        request.path.resize(query);
+    }
     return true;
 }
 
@@ -957,7 +960,21 @@ static bool store_init() {
              // resumes the same turn instead of asking the owner to send the message again.
              "CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY, state TEXT NOT NULL, text TEXT,"
              " image TEXT, reply TEXT, error TEXT, code TEXT, model TEXT, partial TEXT,"
-             " attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);");
+             " attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+             // AP-FB-BC-003 Art. 5 and 7.2: one row per tool invocation, carrying the model's own words before
+             // and after it, the arguments, the real result and the audio report. The page, the audit and the
+             // chime all read this one record, so a call cannot be visible in one place and silent in another.
+             "CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,"
+             " turn TEXT, call_id TEXT, agent TEXT NOT NULL, assignment TEXT, tool TEXT NOT NULL,"
+             " at TEXT NOT NULL, pre TEXT, args TEXT, status TEXT NOT NULL, result TEXT, post TEXT, audio TEXT,"
+             " audio_reason TEXT, recovery TEXT, updated_at TEXT NOT NULL);"
+             // AP-FB-BC-003 Art. 4: a collaboration message from an identified agent, with its turn as the one
+             // source of the reply. The reply is the DeepSeek model's own row; nothing here writes prose for it.
+             "CREATE TABLE IF NOT EXISTS collab(id TEXT PRIMARY KEY, from_agent TEXT NOT NULL,"
+             " to_agent TEXT NOT NULL, text TEXT NOT NULL, turn TEXT, at TEXT NOT NULL);");
+        // A turn now reports what it is doing, not only whether it is running (Art. 2.6). An older store keeps
+        // its rows; the column is added once and stays empty for turns that already finished.
+        exec(db, "ALTER TABLE turns ADD COLUMN phase TEXT");
     }
     sqlite3_close(db);
     return held;
@@ -1418,7 +1435,11 @@ static const char* kToolPreamble =
     "this harness's own source under /srv/basement-chat/server/posix, its unit file and its binary. "
     "Every call is recorded. Use the tools instead of asking the owner to run something for you. The "
     "desktop tool runs commands on the owner's Windows machine, where the drives are /mnt/c, /mnt/d and "
-    "/mnt/f and where powershell.exe and cmd.exe are available.";
+    "/mnt/f and where powershell.exe and cmd.exe are available. "
+    "Say what you are doing around each call: before a call, one short sentence that says what you are about "
+    "to do and why; after the result returns, one short sentence that says what it means before you call "
+    "another tool or answer. Make one tool call per message so that every call has its own sentence. The "
+    "harness shows those sentences and plays one chime for each call.";
 
 // A small JSON reader is enough here: the response carries choices[0].message with an optional
 // tool_calls array whose function.arguments is itself a JSON string.
@@ -1603,10 +1624,22 @@ static bool names_harness(const std::string& command) {
 
 static bool mutating(const std::string& command) {
     static const char* kVerbs[] = {"systemctl", "service ", "kill", "pkill", "killall", "rm ", "rm -",
-                                   "mv ", "install", "truncate", "dd ", "chmod", "chown", "unlink",
-                                   "sed -i", ">", "tee ", "truncate"};
+                                   "mv ", "install ", "truncate", "dd ", "chmod", "chown", "unlink",
+                                   "sed -i", "tee "};
     for (const char* verb : kVerbs) {
         if (command.find(verb) != std::string::npos) return true;
+    }
+    // A redirection is a write. A `>` inside a quoted program is not: `awk 'NR>=2204' basement_chat_posix.cpp`
+    // compares numbers and only reads the file, but the bare "\>" test refused it with the lifecycle sentence
+    // (reported by the DeepSeek Civilian in the collaboration turn, 2026-12-08). Only an unquoted `>` that is
+    // not the first half of `>=` counts.
+    bool single = false, doubleq = false;
+    for (size_t i = 0; i < command.size(); ++i) {
+        const char c = command[i];
+        if (c == '\'' && !doubleq) { single = !single; continue; }
+        if (c == '"' && !single) { doubleq = !doubleq; continue; }
+        if (single || doubleq) continue;
+        if (c == '>' && (i + 1 >= command.size() || command[i + 1] != '=')) return true;
     }
     return false;
 }
@@ -1913,7 +1946,7 @@ static std::string wrap_body(const std::string& messages, bool stream) {
 // follows the row, and a dropped socket, a reload or a restart resumes the same turn instead of asking the owner
 // to say it again.
 struct TurnRow {
-    std::string id, state, text, image, reply, error, code, model, partial;
+    std::string id, state, text, image, reply, error, code, model, partial, phase, updated_at;
     int attempts = 0;
     bool found = false;
 };
@@ -1939,8 +1972,8 @@ static bool turn_load(const std::string& id, TurnRow& out) {
     if (!db) return false;
     sqlite3_stmt* q = nullptr;
     bool found = false;
-    if (sqlite3_prepare_v2(db, "SELECT state, text, image, reply, error, code, model, partial, attempts"
-                               " FROM turns WHERE id = ?", -1, &q, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT state, text, image, reply, error, code, model, partial, attempts,"
+                               " phase, updated_at FROM turns WHERE id = ?", -1, &q, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
         if (sqlite3_step(q) == SQLITE_ROW) {
             out.id = id;
@@ -1953,6 +1986,8 @@ static bool turn_load(const std::string& id, TurnRow& out) {
             out.model = column_text(q, 6);
             out.partial = column_text(q, 7);
             out.attempts = sqlite3_column_int(q, 8);
+            out.phase = column_text(q, 9);
+            out.updated_at = column_text(q, 10);
             out.found = true;
             found = true;
         }
@@ -2040,6 +2075,8 @@ static std::string turn_json(const TurnRow& turn) {
     if (!turn.error.empty()) body += ",\"error\":\"" + json_escape(turn.error) + "\"";
     if (!turn.code.empty()) body += ",\"code\":\"" + json_escape(turn.code) + "\"";
     if (!turn.model.empty()) body += ",\"model\":\"" + json_escape(turn.model) + "\"";
+    body += ",\"phase\":\"" + json_escape(turn.phase) + "\"";
+    body += ",\"updated_at\":\"" + json_escape(turn.updated_at) + "\"";
     body += ",\"attempts\":" + std::to_string(turn.attempts) + "}";
     return body;
 }
@@ -2084,6 +2121,23 @@ static void turn_body(const std::string& id);
 // interrupted mid-answer, so it is re-run here: its words are stored, its acts are in the history as tool rows,
 // and the model continues from what it had already done instead of being asked about it again.
 static void turn_resume_all() {
+    // AP-FB-BC-003 Art. 7.3 and AT-12: a call that was still running when this process stopped has an outcome
+    // this harness cannot establish. It is marked unknown rather than success or failure, and the page shows
+    // that word. The turn itself is still re-run below, and its own record says so.
+    if (sqlite3* db = db_open()) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, "UPDATE events SET status = 'unknown', recovery = ?, updated_at = ?"
+                                   " WHERE status = 'running'", -1, &q, nullptr) == SQLITE_OK) {
+            const std::string at = utc_iso();
+            sqlite3_bind_text(q, 1, "the harness restarted while this call was running; its outcome is not "
+                                    "established, so it is not reported as success or failure", -1,
+                              SQLITE_TRANSIENT);
+            sqlite3_bind_text(q, 2, at.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(q);
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+    }
     std::vector<std::string> ids;
     sqlite3* db = db_open();
     if (!db) return;
@@ -2106,6 +2160,229 @@ static void turn_resume_all() {
     }
     sqlite3_close(db);
     for (const std::string& id : ids) std::thread(turn_body, id).detach();
+}
+
+// ------------------------------------------------------------ tool-call events (AP-FB-BC-003 Art. 5, 7)
+// The agent named on every event is the one that owns the model connection, not this repair worker. The prose in
+// these rows is the model's own text or it is empty; this file never writes a sentence on its behalf.
+static const char* kModelAgent = "basement-chat-deepseek";
+
+// AP-FB-BC-003 Art. 7.5: a credential named in the arguments is withheld from the visible record. The tool, the
+// path and the outcome stay, so the event still proves which operation ran and whether it succeeded.
+static std::string redact_arguments(const std::string& text) {
+    static const char* keys[] = {"key", "token", "secret", "password", "authorization", "cookie"};
+    std::string out = text;
+    for (const char* key : keys) {
+        const std::string needle = std::string("\"") + key + "\"";
+        size_t at = 0;
+        while ((at = out.find(needle, at)) != std::string::npos) {
+            size_t colon = out.find(':', at + needle.size());
+            if (colon == std::string::npos) break;
+            size_t value = colon + 1;
+            while (value < out.size() && out[value] == ' ') ++value;
+            if (value >= out.size() || out[value] != '"') { at = value; continue; }
+            size_t end = out.find('"', value + 1);
+            if (end == std::string::npos) break;
+            out.replace(value, end - value + 1, "\"[redacted]\"");
+            at = value + 12;
+        }
+    }
+    return out;
+}
+
+static std::string event_new_id() {
+    static std::atomic<unsigned long long> counter{0};
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    return "ev-" + sha256_hex(std::to_string(now) + "|" + std::to_string(getpid()) + "|" +
+                               std::to_string(counter.fetch_add(1)))
+                       .substr(0, 16);
+}
+
+static void turn_phase(const std::string& id, const std::string& phase) {
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE turns SET phase = ?, updated_at = ? WHERE id = ?", -1, &q, nullptr) ==
+        SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, phase.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+}
+
+// The event exists before the operation runs, so a call that never returns is a recorded invocation with an
+// unknown outcome rather than a call the page never saw (Art. 5.3, 7.2).
+static std::string event_begin(const std::string& turn, const std::string& call_id, const std::string& tool,
+                               const std::string& arguments, const std::string& pre) {
+    const std::string id = event_new_id();
+    sqlite3* db = db_open();
+    if (!db) return id;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "INSERT INTO events(id, turn, call_id, agent, assignment, tool, at, pre, args,"
+                               " status, audio, updated_at)"
+                               " VALUES(?,?,?,?,?,?,?,?,?,'running','pending',?)",
+                           -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        const std::string safe = redact_arguments(arguments);
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, turn.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, call_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, kModelAgent, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 5, turn.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 6, tool.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 7, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 8, pre.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 9, safe.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 10, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    return id;
+}
+
+static void event_settle(const std::string& id, const std::string& status, const std::string& result) {
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE events SET status = ?, result = ?, updated_at = ?"
+                               " WHERE id = ? AND status = 'running'", -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, status.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, result.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+}
+
+static void event_prose(const std::string& id, const std::string& which, const std::string& text) {
+    const bool before = which == "pre";
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, before ? "UPDATE events SET pre = ?, updated_at = ? WHERE id = ?"
+                                      : "UPDATE events SET post = ?, updated_at = ? WHERE id = ?",
+                           -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, text.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+}
+
+static bool event_audio(const std::string& id, const std::string& status, const std::string& reason) {
+    sqlite3* db = db_open();
+    if (!db) return false;
+    sqlite3_stmt* q = nullptr;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, "UPDATE events SET audio = ?, audio_reason = ?, updated_at = ? WHERE id = ?",
+                           -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, status.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, reason.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, id.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    return ok;
+}
+
+static std::string query_value(const std::string& query, const char* key) {
+    const std::string needle = std::string(key) + "=";
+    size_t at = 0;
+    while ((at = query.find(needle, at)) != std::string::npos) {
+        if (at == 0 || query[at - 1] == '&') {
+            size_t end = query.find('&', at);
+            return query.substr(at + needle.size(),
+                                end == std::string::npos ? std::string::npos : end - at - needle.size());
+        }
+        at += needle.size();
+    }
+    return std::string();
+}
+
+static long long query_number(const std::string& query, const char* key) {
+    const std::string value = query_value(query, key);
+    return value.empty() ? 0 : strtoll(value.c_str(), nullptr, 10);
+}
+
+static std::string events_json(const std::string& turn, long long after, int limit) {
+    if (limit < 1 || limit > 200) limit = 60;
+    std::string sql = "SELECT seq, id, turn, call_id, agent, tool, at, pre, args, status, result, post, audio,"
+                      " audio_reason, recovery, updated_at FROM events WHERE seq > ?";
+    if (!turn.empty()) sql += " AND turn = ?";
+    sql += " ORDER BY seq LIMIT " + std::to_string(limit);
+    std::string body = "{\"events\":[";
+    bool first = true;
+    sqlite3* db = db_open();
+    if (db) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &q, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(q, 1, after);
+            if (!turn.empty()) sqlite3_bind_text(q, 2, turn.c_str(), -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                if (!first) body += ",";
+                first = false;
+                body += "{\"seq\":" + std::to_string(sqlite3_column_int64(q, 0)) + ",\"id\":\"" +
+                        json_escape(column_text(q, 1)) + "\",\"turn\":\"" + json_escape(column_text(q, 2)) +
+                        "\",\"call\":\"" + json_escape(column_text(q, 3)) + "\",\"agent\":\"" +
+                        json_escape(column_text(q, 4)) + "\",\"tool\":\"" + json_escape(column_text(q, 5)) +
+                        "\",\"at\":\"" + json_escape(column_text(q, 6)) + "\",\"pre\":\"" +
+                        json_escape(column_text(q, 7)) + "\",\"args\":\"" + json_escape(column_text(q, 8)) +
+                        "\",\"status\":\"" + json_escape(column_text(q, 9)) + "\",\"result\":\"" +
+                        json_escape(column_text(q, 10)) + "\",\"post\":\"" + json_escape(column_text(q, 11)) +
+                        "\",\"audio\":\"" + json_escape(column_text(q, 12)) + "\",\"audio_reason\":\"" +
+                        json_escape(column_text(q, 13)) + "\",\"recovery\":\"" + json_escape(column_text(q, 14)) +
+                        "\",\"updated_at\":\"" + json_escape(column_text(q, 15)) + "\"}";
+            }
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+    }
+    return body + "]}";
+}
+
+// The collaboration record names the author, the turn that carries the reply and the reply as the store holds it.
+// The reply is never copied here: it is the model's own assistant row, so there is one author of it.
+static std::string collab_json(const std::string& id, size_t limit) {
+    std::string sql = "SELECT c.id, c.from_agent, c.to_agent, c.text, c.turn, c.at, t.state, t.reply"
+                      " FROM collab c LEFT JOIN turns t ON t.id = c.turn";
+    if (!id.empty()) sql += " WHERE c.id = ?";
+    sql += " ORDER BY c.at DESC LIMIT " + std::to_string(limit);
+    std::string body = "{\"collab\":[";
+    bool first = true;
+    sqlite3* db = db_open();
+    if (db) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &q, nullptr) == SQLITE_OK) {
+            if (!id.empty()) sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                if (!first) body += ",";
+                first = false;
+                body += "{\"id\":\"" + json_escape(column_text(q, 0)) + "\",\"from\":\"" +
+                        json_escape(column_text(q, 1)) + "\",\"to\":\"" + json_escape(column_text(q, 2)) +
+                        "\",\"text\":\"" + json_escape(column_text(q, 3)) + "\",\"turn\":\"" +
+                        json_escape(column_text(q, 4)) + "\",\"at\":\"" + json_escape(column_text(q, 5)) +
+                        "\",\"state\":\"" + json_escape(column_text(q, 6)) + "\",\"reply\":\"" +
+                        json_escape(column_text(q, 7)) + "\"}";
+            }
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+    }
+    return body + "]}";
 }
 
 static Reply handle_api_chat(const Request& request) {
@@ -2224,11 +2501,14 @@ static void turn_body(const std::string& turn_id) {
     std::string content, model, request_id, detail, code;
     int attempt = 0;
     bool answered = false, exhausted = false;
+    // Calls that have returned but have no post-call statement yet. The model's next words settle them.
+    std::vector<std::string> open_events;
     int rounds = 0;
     auto last_partial = std::chrono::steady_clock::now();
     // Each round is one model turn. A round that asks for tools executes them and asks again with their
     // output; six rounds is the bound, so a loop cannot run forever inside one page request.
     for (rounds = 1; rounds <= 6 && !answered && !exhausted; ++rounds) {
+        turn_phase(turn_id, "model");
         std::string payload = wrap_body(messages, true);
         bool reached = false;
         for (attempt = 1; attempt <= kAttempts && !reached; ++attempt) {
@@ -2303,6 +2583,17 @@ static void turn_body(const std::string& turn_id) {
             continue;
         }
         if (calls && calls->t == 'a' && !calls->a.empty()) {
+            // AP-FB-BC-003 Art. 5.2/5.4: the words the model said in this round are its post-call statement for
+            // the calls it made last round and its pre-call statement for the calls it makes now. They are stored
+            // as the model's own row and attached to the call events. If it said nothing, the field stays empty
+            // and the page reports that the agent gave no prose; the harness does not write the sentence for it.
+            const std::string said_text = (said && said->t == 's') ? said->s : "";
+            if (!trim(said_text).empty()) {
+                for (const std::string& event_id : open_events) event_prose(event_id, "post", said_text);
+                store_row("assistant", said_text, kModel, turn_id);
+                open_events.clear();
+            }
+            turn_phase(turn_id, "tool");
             // The assistant's own tool-call message goes back upstream unchanged, or the next turn has no
             // record of what it asked for.
             std::string assistant = "{\"role\":\"assistant\",\"content\":";
@@ -2331,16 +2622,27 @@ static void turn_body(const std::string& turn_id) {
                 std::string name = nm && nm->t == 's' ? nm->s : "";
                 std::string arguments = ag && ag->t == 's' ? ag->s : "{}";
                 std::string record;
+                const std::string event_id = event_begin(turn_id, call_id, name, arguments, said_text);
                 std::string result = tool_call(name, arguments, record);
+                const bool held = record.find(" exit 0 ") != std::string::npos;
                 store_row("tool", record + "\n" + result.substr(0, 2000), kModel, call_id);
+                event_settle(event_id, held ? "held" : "failed", result.substr(0, 600));
+                open_events.push_back(event_id);
                 messages += ",{\"role\":\"tool\",\"tool_call_id\":\"" + json_escape(call_id) +
                             "\",\"content\":\"" + json_escape(result) + "\"}";
             }
+            turn_phase(turn_id, "model");
             continue;
         }
+        // The final answer follows the last result, so it is also that call's post-call statement.
+        for (const std::string& event_id : open_events) event_prose(event_id, "post", content);
+        open_events.clear();
         answered = true;
     }
     if (!answered) {
+        // A call that ran stays settled with an empty post-call field: the model never spoke after it, and that
+        // is the record. Nothing is rewritten as success.
+        open_events.clear();
         if (code == "model-answer-empty") {
             turn_fail(turn_id, code,
                       "the provider returned six empty answers in a row, so nothing is stored as an answer and "
@@ -2448,6 +2750,98 @@ static Reply route(const Request& request) {
     if (request.method == "GET" && request.path == "/api/turn") {
         reply.no_store = true;
         reply.body = turn_latest_running_json();
+        return reply;
+    }
+    // AP-FB-BC-003 Art. 7.4: current activity and its history are the same rows, so a refresh or a reconnect
+    // reads what actually happened instead of starting a new account of it. `after` is the last seq the caller
+    // holds; `turn` narrows the list to one assignment.
+    if (request.method == "GET" && request.path == "/api/events") {
+        reply.no_store = true;
+        reply.body = events_json(query_value(request.query, "turn"),
+                                 query_number(request.query, "after"),
+                                 static_cast<int>(query_number(request.query, "limit")));
+        return reply;
+    }
+    // Art. 6.3: the page reports what the browser did with the chime, so the event says whether the sound was
+    // heard, was blocked by the browser, or was turned off on purpose. An intentional mute is a preference, not
+    // an audio failure (Art. 6.8).
+    if (request.method == "POST" && request.path.rfind("/api/event/", 0) == 0) {
+        const std::string rest = request.path.substr(std::string("/api/event/").size());
+        const size_t slash = rest.find('/');
+        const std::string id = rest.substr(0, slash);
+        const std::string verb = slash == std::string::npos ? std::string() : rest.substr(slash + 1);
+        if (verb != "audio" || id.empty()) {
+            reply.status = 404;
+            reply.body = json_error("event-route-unknown", "POST /api/event/<id>/audio");
+            return reply;
+        }
+        std::string status, reason;
+        json_field(request.body, "status", status);
+        json_field(request.body, "reason", reason);
+        if (status != "played" && status != "blocked" && status != "off" && status != "unavailable") {
+            reply.status = 400;
+            reply.body = json_error("audio-status-unknown",
+                                    "send {\"status\":\"played|blocked|off|unavailable\",\"reason\":\"…\"}");
+            return reply;
+        }
+        if (!event_audio(id, status, reason)) {
+            reply.status = 404;
+            reply.body = json_error("event-absent", id + " is not an event this harness holds");
+            return reply;
+        }
+        reply.body = "{\"event\":\"" + json_escape(id) + "\",\"audio\":\"" + json_escape(status) + "\"}";
+        return reply;
+    }
+    // AP-FB-BC-003 Art. 4: a real channel between the repair agent and the DeepSeek Civilian. A coordination
+    // message is a turn like any other, marked with its author, so the reply is the model's own answer and the
+    // record keeps both identities apart instead of relaying words through the owner's chat.
+    if (request.method == "POST" && request.path == "/api/collab") {
+        std::string from, text;
+        if (!json_field(request.body, "from", from) || !json_field(request.body, "text", text) ||
+            trim(text).empty()) {
+            reply.status = 400;
+            reply.body = json_error("collab-incomplete", "send {\"from\":\"freebuff\",\"text\":\"…\"}");
+            return reply;
+        }
+        if (from != "freebuff") {
+            reply.status = 403;
+            reply.body = json_error("collab-agent-unknown",
+                                    from + " is not a participating agent on this interface");
+            return reply;
+        }
+        const std::string coordinated =
+            "[coordination from Freebuff Desktop Civilian - not the owner]\n" + trim(text);
+        const std::string turn = turn_new_id();
+        store_row("user", coordinated, std::string(), turn);
+        turn_create(turn, coordinated, "");
+        std::thread(turn_body, turn).detach();
+        const std::string id = "col-" + sha256_hex(turn + "|" + from).substr(0, 12);
+        sqlite3* db = db_open();
+        if (db) {
+            sqlite3_stmt* q = nullptr;
+            if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO collab(id, from_agent, to_agent, text, turn, at)"
+                                       " VALUES(?,?,?,?,?,?)", -1, &q, nullptr) == SQLITE_OK) {
+                const std::string at = utc_iso();
+                sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 2, from.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 3, kModelAgent, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 4, trim(text).c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 5, turn.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 6, at.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(q);
+                sqlite3_finalize(q);
+            }
+            sqlite3_close(db);
+        }
+        reply.body = "{\"collab\":\"" + id + "\",\"turn\":\"" + json_escape(turn) +
+                     "\",\"state\":\"running\"}";
+        return reply;
+    }
+    if (request.method == "GET" && request.path.rfind("/api/collab", 0) == 0) {
+        reply.no_store = true;
+        std::string id = request.path.substr(std::string("/api/collab").size());
+        if (!id.empty() && id[0] == '/') id = id.substr(1);
+        reply.body = collab_json(id, 20);
         return reply;
     }
     if (request.method == "GET" && request.path == "/api/history") {

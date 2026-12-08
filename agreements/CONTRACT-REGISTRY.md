@@ -18,11 +18,13 @@ content hash is recorded. Reading a contract, acknowledging it or describing it 
 | 4 | AP-ODK-001 authority record (devkit acts and envelope) | AP-ODK-001 | 1 | `logs/authority/2026-12-08-ap-odk-001.jsonl` | 1 043 | see the dual-signature envelope in `probes/ap-odk-001-envelope.json` | 2026-12-08 | 2026-12-08 | **active** — dual-signed by two distinct keys |
 | 5 | Basement Chat Harness Capability Restoration and Unrequested Restriction Removal Agreement | AP-FB-BC-001 | 1.0 | received as an execution assignment; its operative text is reproduced in `logs/records/2026-12-08-ap-fb-bc-001-capability-restoration.md` §1–§5 and its obligations are recorded there | — | — | 2026-12-08 | 2026-12-08 | **proposed** — assigned to this worker, not adopted or dated by me; the full contract text is **not yet archived in this repository** and is recorded as an outstanding registration (§7.8) |
 | 6 | Basement Chat Harness Availability, Request Lifecycle, and Civilian Isolation Incident Contract | AP-FB-BC-002 | 1.0 | received as an active incident assignment; obligations and evidence in `logs/records/2026-12-08-ap-fb-bc-002-availability-and-isolation.md` | — | — | 2026-12-08 | 2026-12-08 | **proposed** — assigned to this worker, not adopted or dated by me; full contract text not archived in this repository (outstanding registration, §7.8) |
+| 7 | Freebuff Desktop — Basement Chat Civilian Continuity, Observability, and Collaborative Harness Repair Agreement | AP-FB-BC-003 | 1.0 | received as a conversation turn; obligations, changes and evidence in `logs/records/2026-12-08-ap-fb-bc-003-observability-and-collaboration.md` | — | — | 2026-12-08 | 2026-12-08 | **proposed** — assigned to this worker, not adopted or dated by me; full contract text **not yet archived** in this repository (outstanding registration, §7.8) |
 
 ## Registration failures (outstanding work, §7.8)
 
 | Document | State | Reason | Outstanding operation |
 |---|---|---|---|
+| AP-FB-BC-003 rev 1.0 | **full text not preserved** | it was delivered in a conversation turn and not written to this project; its obligations and evidence are in record #7 | obtain the text again from the owner and archive it verbatim under `agreements/`, then re-register. It must **not** be reconstructed from memory (§7.6) |
 | AP-BC-001 Draft 1.0 (parent agreement, first revision) | **full text not preserved** | it was delivered in a conversation turn and never written to this project; only its obligations are summarised in this registry's predecessor files | obtain the text again from the owner and archive it verbatim beside rev 2.0, then re-register. It must **not** be reconstructed from memory (§7.6) |
 | Schedule 1 rows marked `unresolved` below | partially discovered | the authoritative source was not found by the discovery performed in this pass | run the discovery, then fill the row with a verified identity |
 
@@ -51,6 +53,8 @@ content hash is recorded. Reading a contract, acknowledging it or describing it 
 | MCP interface specification | `orchestration-devkit/.mcp.json` declares 10 tools; the running stream answers **19** and refuses `initialize`/`tools/list` on the stream (method is the tool name). NDJSON line protocol on `127.0.0.1:8742`, `{stream:true, client, method, params}`. Measured 2026-12-08 in `probes/mcp-r2/summary.json` | discovered, declaration narrower than the binary |
 | Audit specification | `web/contour.js` `auditSurfaces()` + `web/contour-audit.js`; refusals recorded at `POST /api/refuse`, read at `GET /api/refuse` | discovered |
 | Assignment persistence | `assignments`, `assignment_steps` and `assignment_ops` in `data/chat.db`, worked by `assignment_worker_loop` and resumed at boot | **resolved** 2026-12-08 — the worker ticks, a failed step blocks honestly, and a restart resumes pending steps |
+| Tool-call event record | `events` in `data/chat.db`; written by `event_begin` before the operation, settled by `event_settle`, read at `GET /api/events?turn=&after=`; audio state at `POST /api/event/<id>/audio` | **resolved** 2026-12-08 — 22/22 in `probes/2026-12-08-ap-fb-bc-003-observability.sh`, with the model's own pre- and post-call prose on both real calls |
+| Collaboration interface | `POST /api/collab` (`from: freebuff` only) starts a turn marked with its author; `GET /api/collab[/<id>]` joins the record to that turn, so the reply has one author | **resolved** 2026-12-08 — the DeepSeek Civilian answered a coordination message in its own words and reported a real harness defect in the same turn |
 | Turn persistence | `turns` in `data/chat.db`; `POST /api/chat` accepts a turn id, `GET /api/turn/<id>` follows it, `turn_resume_all` re-runs an interrupted turn at boot | **resolved** 2026-12-08 — 18/18 in `probes/2026-12-08-ap-fb-bc-002-r2-durable-turn.sh` |
 | GitHub recording precedent | `alacripose/secure-shell-restore` issue #12 (comments 7527204739, 7527368109, 7527515825, 7527687984, 7528016299) | discovered |
 
@@ -59,6 +63,14 @@ Completion rule (§Schedule 1): a row is complete only when its identity is veri
 
 ## Evidence of registration
 
+- AP-FB-BC-003 probe: `probes/2026-12-08-ap-fb-bc-003-observability.sh` — **22 passed, 0 failed** on
+  2026-12-08 against the live model; rows in `probes/ap-fb-bc-003/`. The two real calls carry the model's
+  own pre- and post-call prose, and the coordination message was answered by the DeepSeek Civilian.
+- AP-FB-BC-003 lifecycle probe: `probes/2026-12-08-ap-fb-bc-003-refusal-check.sh` — **4 passed, 0 failed**;
+  output in `probes/ap-fb-bc-003/refusal-check.txt`. A quoted `>=` read is allowed; a teardown is still refused.
+- Deployed digests: `basement_chat_posix.cpp 7ef9ea7d…fe6fbe4`, `app.js 0e4cd229…417789b`,
+  `index.html 2a10f683…545c0c2`, `sw.js 31b78792…e3a2dd`, installed `basement-chat-posix 749d8b78…70e64e9`;
+  local and host sources are identical and the installed binary equals the staged binary.
 - Text written: `agreements/AP-BC-001-v2.0.md`, `agreements/AP-BC-001-schedule-4.md`.
 - Hashes computed in this project and recorded above.
 - Commit: the commit that carries this file (see `git log -- agreements/`).
