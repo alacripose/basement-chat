@@ -10,6 +10,12 @@
   --danger: #e0796b;
   --sans: "Archivo", "Segoe UI", system-ui, -apple-system, sans-serif;
   --mono: "IBM Plex Mono", "Cascadia Mono", Consolas, monospace;
+  /* The phone shell's own values, carried from popit-shell ui/phone.css rather than invented: every use keeps
+     a 0px fallback, so a device without a notch computes 0 instead of dropping the declaration. */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
 }
 
 * { box-sizing: border-box; }
@@ -25,12 +31,18 @@ html, body {
   -webkit-text-size-adjust: 100%;
 }
 
+/* The shell is one viewport tall and the conversation scrolls inside it. popit-shell's phone sheet does the
+   same, and for a measured reason: a body that scrolls under a sticky header and a sticky composer moves the
+   header across the content on a phone, so taps near the top land on the bar instead of the conversation and
+   the top of the page reads as dead. Docking the bar and the composer in a fixed-height column removes the
+   overlap instead of papering over it. */
 body {
-  min-height: 100vh;
-  min-height: 100dvh;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  padding: calc(var(--safe-top)) calc(var(--safe-right)) calc(var(--safe-bottom)) calc(var(--safe-left));
 }
 
 /* Nothing on this page paints without the family contour. A surface is a nine-slice: its paint is the
@@ -61,8 +73,8 @@ body {
 [data-contour].popit-button { background: none; border: 0; }
 
 .bar {
-  position: sticky;
-  top: 0;
+  flex: none;
+  position: relative;
   z-index: 3;
   display: flex;
   align-items: center;
@@ -108,11 +120,19 @@ body[data-key="present"] .state { color: var(--gold); }
   --surface-fill: transparent;
   --surface-stroke: var(--hairline);
   cursor: pointer;
+  /* A tap is a tap: no 300 ms wait and no double-tap zoom stealing the first touch. */
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
+button, .attach, input, textarea { touch-action: manipulation; }
 .ghost:active { color: var(--ink); --surface-stroke: var(--muted); }
 
 .log {
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -172,6 +192,7 @@ body[data-key="present"] .state { color: var(--gold); }
 .attachment[hidden] { display: none; }
 
 .attachment {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -231,13 +252,13 @@ body[data-key="present"] .state { color: var(--gold); }
 }
 
 .composer {
-  position: sticky;
-  bottom: 0;
+  flex: none;
+  position: relative;
   z-index: 3;
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+  padding: 12px 16px calc(12px + var(--safe-bottom));
   max-width: 760px;
   width: 100%;
   margin: 0 auto;
@@ -281,6 +302,7 @@ body[data-key="present"] .state { color: var(--gold); }
 }
 
 .foot {
+  flex: none;
   display: flex;
   justify-content: space-between;
   gap: 12px;
@@ -301,6 +323,7 @@ body[data-key="present"] .state { color: var(--gold); }
 
 /* The waiting line: one moving square while a reply is in flight, and nothing else on the page moves. */
 .busy {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -343,6 +366,7 @@ body[data-key="present"] .state { color: var(--gold); }
 /* Code mode: the same contour surfaces as the composer, laid out as one panel so a person can read, change,
    save and run on the machine without leaving the page. */
 .code {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -350,6 +374,9 @@ body[data-key="present"] .state { color: var(--gold); }
   width: 100%;
   margin: 12px auto 0;
   padding: 0 16px;
+  max-height: 45dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .code[hidden] { display: none; }
 .code-row { display: flex; gap: 8px; align-items: center; }

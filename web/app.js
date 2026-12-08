@@ -86,8 +86,14 @@ function systemLine(text, code, kind) {
   log.appendChild(row);
 }
 
+// The conversation is its own scroll box (the shell is one viewport tall so the header can never float over
+// the reading area on a phone), so the thing that scrolls is the log, not the window.
 function scroll() {
-  window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+  // Instant, not smooth: a smooth scroll that restarts on every 400 ms stream sample never finishes, so the
+  // newest line stayed just below the fold while the answer was being written. The second pass runs after the
+  // contour frames have laid out, because a surface that grows after this call leaves the tail below the fold.
+  log.scrollTop = log.scrollHeight;
+  requestAnimationFrame(function () { log.scrollTop = log.scrollHeight; });
 }
 
 // The answer as it is being produced. It is a separate node because it is not yet a stored message: it is

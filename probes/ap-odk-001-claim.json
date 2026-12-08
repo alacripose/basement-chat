@@ -1,0 +1,9 @@
+{
+  "schema": "popit.envelope.claim/1",
+  "agreement": "AP-ODK-001",
+  "claim": "The orchestration devkit performed write, read, replace and refusals on 2026-12-08 for ticket T-BASEMENT-0002",
+  "artifacts": [
+    "projects/basement-chat/data/probes/acceptance-artifact.txt blake3:11ed3f98313cad6d78b9a8374cdcd23566b22431ecddfbaa1d4ed49209f84921"
+  ],
+  "at": "2026-12-08"
+}

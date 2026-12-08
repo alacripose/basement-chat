@@ -1,0 +1,12 @@
+{
+  "claim": "{\n  \"schema\": \"popit.envelope.claim/1\",\n  \"agreement\": \"AP-ODK-001\",\n  \"claim\": \"The orchestration devkit performed write, read, replace and refusals on 2026-12-08 for ticket T-BASEMENT-0002\",\n  \"artifacts\": [\n    \"projects/basement-chat/data/probes/acceptance-artifact.txt blake3:11ed3f98313cad6d78b9a8374cdcd23566b22431ecddfbaa1d4ed49209f84921\"\n  ],\n  \"at\": \"2026-12-08\"\n}\n",
+  "digest": "c31b608461c81ca4bdbf35e8455299a4cbd4d46e394a78b9a59f80a0b90465f5",
+  "signers": [
+    "948e63587cc1458655d463ad81afd01bd4cdb36b82fd949935bd0bedeb41f0e6",
+    "accc01dd6f2a8abb4ae98b73609311aa7e39527c8c37866d75130944bfbdb591"
+  ],
+  "signatures": [
+    "da6bd8c34f55bc84070f339726f38c004ee1eb0032d462e0eb28212f6ca9bccd68b3071d2accac33df69777f5180855dc99af46932e0f1d55fb5ae7ea1234f08",
+    "4373bc7cc5f93aa246477a57ec878f744a6905f98eba4c613c8c78def4234aa4faef5a27c98b9ad508bdee1e88bbe1d3e08e81515e9d5c0df4aaee7ffe09720f"
+  ]
+}
