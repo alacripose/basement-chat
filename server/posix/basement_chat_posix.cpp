@@ -451,9 +451,102 @@ static bool store_init() {
         exec(db, "ALTER TABLE messages ADD COLUMN digest TEXT");
         ensure_identity(db);
         import_legacy_log(db);
+        // R12: the six memory planes the contract names, each its own table with its own key space, so a
+        // plane can be read, written and refused by name instead of all memory being one message list.
+        // Episodic carries an outcome column because the contract's own question is what happened, with
+        // whom, and how it turned out.
+        exec(db,
+             "CREATE TABLE IF NOT EXISTS plane_working(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);"
+             "CREATE TABLE IF NOT EXISTS plane_episodic(id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT,"
+             " body TEXT, outcome TEXT, at TEXT, digest TEXT);"
+             "CREATE TABLE IF NOT EXISTS plane_semantic(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);"
+             "CREATE TABLE IF NOT EXISTS plane_procedural(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);"
+             "CREATE TABLE IF NOT EXISTS plane_social(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);"
+             "CREATE TABLE IF NOT EXISTS plane_autobiographical(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);");
     }
     sqlite3_close(db);
     return held;
+}
+
+static const char* kPlaneNames[] = {"working", "episodic", "semantic", "procedural", "social",
+                                    "autobiographical"};
+
+static bool plane_known(const std::string& plane) {
+    for (const char* name : kPlaneNames) {
+        if (plane == name) return true;
+    }
+    return false;
+}
+
+static std::string plane_names_json() {
+    std::string out = "[";
+    for (size_t i = 0; i < sizeof(kPlaneNames) / sizeof(kPlaneNames[0]); ++i) {
+        if (i) out += ",";
+        out += "\"" + std::string(kPlaneNames[i]) + "\"";
+    }
+    return out + "]";
+}
+
+// One write path, one row, one digest per plane. The digest covers the plane name and the row, so a row
+// that was moved between planes cannot keep its identity.
+static bool plane_write(const std::string& plane, const std::string& key, const std::string& body,
+                        const std::string& outcome, std::string& digest) {
+    if (!plane_known(plane)) return false;
+    sqlite3* db = db_open();
+    if (!db) return false;
+    const std::string at = utc_iso();
+    digest = "sha256:" +
+             sha256_hex(at + "|" + plane + "|" + key + "|" + body + "|" + outcome + "|" + agent_id());
+    const bool episodic = plane == "episodic";
+    const std::string sql = "INSERT OR REPLACE INTO plane_" + plane +
+                            (episodic ? "(subject, body, outcome, at, digest) VALUES(?,?,?,?,?)"
+                                      : "(key, body, at, digest) VALUES(?,?,?,?)");
+    sqlite3_stmt* stmt = nullptr;
+    bool ok = sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK;
+    if (ok) {
+        int column = 1;
+        sqlite3_bind_text(stmt, column++, key.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, column++, body.c_str(), -1, SQLITE_TRANSIENT);
+        if (episodic) sqlite3_bind_text(stmt, column++, outcome.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, column++, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, column++, digest.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(stmt) == SQLITE_DONE;
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+    return ok;
+}
+
+static std::string plane_read(const std::string& plane, size_t limit) {
+    sqlite3* db = db_open();
+    if (!db) return "[]";
+    const bool episodic = plane == "episodic";
+    const std::string sql = std::string("SELECT ") +
+                            (episodic ? "subject, body, outcome, at, digest" : "key, body, at, digest") +
+                            " FROM plane_" + plane + " ORDER BY rowid DESC LIMIT ?";
+    sqlite3_stmt* stmt = nullptr;
+    std::string out = "[";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(limit));
+        bool first = true;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            auto text = [&](int column) -> std::string {
+                const unsigned char* value = sqlite3_column_text(stmt, column);
+                return value ? reinterpret_cast<const char*>(value) : "";
+            };
+            const std::string key = text(0), body = text(1);
+            const std::string outcome = episodic ? text(2) : "";
+            const std::string at = text(episodic ? 3 : 2), digest = text(episodic ? 4 : 3);
+            if (!first) out += ",";
+            out += "{\"key\":\"" + json_escape(key) + "\",\"body\":\"" + json_escape(body) + "\"" +
+                   (episodic ? ",\"outcome\":\"" + json_escape(outcome) + "\"" : "") +
+                   ",\"at\":\"" + json_escape(at) + "\",\"digest\":\"" + json_escape(digest) + "\"}";
+            first = false;
+        }
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+    return out + "]";
 }
 
 static std::vector<std::string> history_rows(size_t limit) {
@@ -1362,6 +1455,12 @@ static Reply handle_api_chat(const Request& request) {
     if (model.empty()) model = kModel;
     store_row("user", text);
     store_row("assistant", content, model, request_id);
+    // The same turn lands in two memory planes as well as the message list: working memory holds the
+    // objective being pursued, episodic memory what happened and how it turned out.
+    std::string plane_digest;
+    plane_write("working", "objective", text, "", plane_digest);
+    plane_write("episodic", request_id.empty() ? utc_iso() : request_id, text, content.substr(0, 400),
+                plane_digest);
     reply.body = "{\"reply\":\"" + json_escape(content) + "\",\"at\":\"" + utc_iso() + "\"";
     reply.body += ",\"model\":\"" + json_escape(model) + "\"";
     if (!request_id.empty()) reply.body += ",\"request_id\":\"" + json_escape(request_id) + "\"";
@@ -1466,6 +1565,58 @@ static Reply route(const Request& request) {
         store_row("tool", record + "\n" + output.substr(0, 2000), kModel, "page");
         reply.body = "{\"tool\":\"" + json_escape(tool) + "\",\"record\":\"" + json_escape(record) +
                      "\",\"output\":\"" + json_escape(output) + "\"}";
+        return reply;
+    }
+    // R12: one read path and one write path per memory plane. An unknown plane is refused by name with the
+    // six listed, so a typo can never read as an empty memory.
+    if (request.path == "/api/plane" || request.path.rfind("/api/plane/", 0) == 0) {
+        if (request.method == "POST") {
+            std::string plane, key, body, outcome;
+            json_field(request.body, "plane", plane);
+            json_field(request.body, "key", key);
+            json_field(request.body, "body", body);
+            json_field(request.body, "outcome", outcome);
+            if (plane.empty()) {
+                reply.status = 400;
+                reply.body = json_error("plane-absent", "send a plane; the six are " + plane_names_json());
+                return reply;
+            }
+            if (!plane_known(plane)) {
+                reply.status = 404;
+                reply.body = json_error("plane-unknown", plane + " is not a memory plane; the six are " +
+                                                               plane_names_json());
+                return reply;
+            }
+            if (trim(key).empty() || trim(body).empty()) {
+                reply.status = 400;
+                reply.body = json_error("plane-row-incomplete", "a plane row needs a key and a body");
+                return reply;
+            }
+            std::string digest;
+            if (!plane_write(plane, key, body, outcome, digest)) {
+                reply.status = 503;
+                reply.body = json_error("plane-unwritable",
+                                        "the store refused a write to plane_" + plane + " at " + db_path());
+                return reply;
+            }
+            reply.body = "{\"plane\":\"" + json_escape(plane) + "\",\"key\":\"" + json_escape(key) +
+                         "\",\"digest\":\"" + json_escape(digest) + "\"}";
+            return reply;
+        }
+        if (request.method != "GET" || request.path == "/api/plane") {
+            reply.status = 400;
+            reply.body = json_error("plane-absent",
+                                    "read /api/plane/<name>; the six are " + plane_names_json());
+            return reply;
+        }
+        const std::string plane = request.path.substr(11);
+        if (!plane_known(plane)) {
+            reply.status = 404;
+            reply.body = json_error("plane-unknown",
+                                    plane + " is not a memory plane; the six are " + plane_names_json());
+            return reply;
+        }
+        reply.body = "{\"plane\":\"" + json_escape(plane) + "\",\"rows\":" + plane_read(plane, 50) + "}";
         return reply;
     }
     if (request.method == "POST" && request.path == "/api/chat") return handle_api_chat(request);

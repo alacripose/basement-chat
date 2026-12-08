@@ -8,7 +8,13 @@ Not started / Implemented / Integrated / Tested / Verified / Published / Blocked
 Owner: the Business. Worker: the Freebuff Desktop Civilian. The Basement Chat PWA DeepSeek session is a
 separate application capability, never this worker (parent contract §3).
 
-Last pass: 2026-12-08, commits `922628e` (harness tools) and `c07fde3` (page shows the harness acting).
+Last pass: 2026-12-08, commits `922628e` (harness tools), `c07fde3` (page shows the harness acting), `54ad829`
+(register + ticket), `eb9e07a` (code mode on the page, R9/R11), `63b9eea` (streaming, R4), and the memory-plane
+commit (R12).
+
+Governing contracts in force: the Parent contract, Amendment 01 (register + continuation), Amendment 02 (no
+workload estimation, no invented stopping), and the **Civilian Doctrine and Legal Reasoning Contract** (nine-field
+decision analysis, precedent, correction on the record). Consequential decisions live in `decisions/`.
 
 | id | requirement (plain language) | authority | state | evidence | depends on | next action | verification |
 |---|---|---|---|---|---|---|---|
@@ -23,7 +29,7 @@ Last pass: 2026-12-08, commits `922628e` (harness tools) and `c07fde3` (page sho
 | R9 | The PWA must support a code-mode workflow: read, edit, run, test against a repository. | parent §10.2 | Verified | a Code panel on the page drives `POST /api/act`, which is the same executor and record shape as a model tool call. Live: Save wrote `/srv/basement-chat/data/code-proof.txt` (`write_file exit 0`), Read returned `alpha` into the editor (`read_file exit 0`), the text was changed to `alpha beta` and saved (`write_file exit 0`), Run `cat` returned `alpha beta` (`sh exit 0`); the activity list went 22 → 24 with each act as its own row, no reload. | R8 | a diff/patch act and a test-run affordance | page clicks exercised live through the packaged browser; the only console errors were the page's own deliberate `POST /api/refuse` 405 self-check |
 | R10 | Failures must be visible, recorded and recoverable. | parent §10.4 | Implemented | named refusals (`model-key-absent`, `text-absent`, `contract-unreadable`, `model-admission-refused`) painted as system lines; refusals kept on screen. | — | exercise each refusal on the page | refusal lines present; per-code check not yet run |
 | R11 | A long-running operation must not read as a frozen page. | parent §10.4 | Verified | live turn under an open request: 14.5 s after the send, with `busy` still true, the activity list grew 26 → 27 and the newest row was `sh exit 0 :: echo one` — before any reload or the final re-read. An earlier 36.6 s turn also went 24 → 26. | R8 | none | measured while the request was still open, so the growth cannot be the end-of-turn re-read |
-| R12 | Six memory planes: working, episodic, semantic, procedural, social, autobiographical, each with its own read and write path that survives restart. | `logs/tickets/2026-12-08/harness-civilian-contract.md` gate 3; `docs/civilians-from-openlock-brief.md` §12.4 | Not started | store holds one `messages` table. | R5 | design six tables + read/write routes, refuse an unreadable plane | none |
+| R12 | Six memory planes: working, episodic, semantic, procedural, social, autobiographical, each with its own read and write path that survives restart. | `contract/civilian-contract.md` §3.2 row `memory-episodic` and §3 item 3 (corrected 2026-12-08: the row previously cited `logs/tickets/2026-12-08/harness-civilian-contract.md` gate 3 and `docs/civilians-from-openlock-brief.md` §12.4 — **neither path exists in this project** and `tickets/T-BASEMENT-0002.md` has no gate 3; the contract text above is the authority actually present, see `decisions/2026-12-08-r12-memory-planes.md` §8) | Verified | six tables `plane_working`, `plane_episodic` (+`outcome`), `plane_semantic`, `plane_procedural`, `plane_social`, `plane_autobiographical`; `POST /api/plane` and `GET /api/plane/<name>`. Measured: six page writes all `200` with digests `181a2a80…`, `02b7eed6…`, `f621f1b0…`, `b1279e9f…`, `af7ada54…`, `8cbff714…`; `GET /api/plane/episodic2` → `404 plane-unknown` naming the six; `systemctl restart` → `active` and all six read back with the same digests (row counts `1|1|1|1|1|1`); a live turn wrote `working/objective` (`sha256:8edafb4c…`) and `episodic/chatcmpl-gw-ce79361e39a8` outcome `plane-check` (`sha256:d396ff4a…`). | R5 | retrieval policy beyond newest 50, and a page surface for the planes | persistence measured across a restart, not assumed; `plane-unwritable` not exercised because the store never refused a write |
 | R13 | A GUI act on the Debian machine runs only through the attested driver with an Axis ticket, with the postcondition observed. | harness ticket gate 4; acceptance §2 | Not started | harness drives the host through `sh` (raw root, no ticket); driver at `/home/alacrity/popit-driver`. | R12 | wire `call.sh` + ticket + postcondition read | none |
 | R14 | Every action record carries the §2 fields: body/version, session, operation id, ticket, ack, postcondition, digest, rollback. | acceptance §2 | Not started | tool rows carry name, exit, argument prefix, output digest only. | R13 | extend the row schema and the writer | none |
 | R15 | A persistent requirement register survives sessions and compaction. | amendment §3 | Implemented | this file. | — | update at the end of every pass | this file is the record |
@@ -33,6 +39,10 @@ Last pass: 2026-12-08, commits `922628e` (harness tools) and `c07fde3` (page sho
 
 ## Verification gaps that are not "done"
 
-- R4, R9, R12, R13, R14, R17 are unstarted; none is optional.
-- R10's per-code refusal check and R11's mid-loop append were not exercised.
+- R13, R14, R17 are unstarted; none is optional. R4, R9, R11 and R12 are Verified.
+- R12 has no page surface and no retrieval policy beyond "newest 50"; `plane-unwritable` is unexercised.
+- R10's per-code refusal check was not exercised.
 - The office has no git remote: commits are local until the owner names a repository for this project.
+- R12's original citation named two paths that do not exist; kept visible in its row, corrected there and in
+  `decisions/2026-12-08-r12-memory-planes.md`. Every other row's citation has not yet been re-checked against
+  the tree — that check is owed and is not claimed done.
