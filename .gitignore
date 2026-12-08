@@ -4,3 +4,6 @@
 *.ilk
 data/
 secret/
+web/controls.css
+web/contour.js
+web/contour.json

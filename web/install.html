@@ -4,67 +4,85 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0c0e11">
-  <title>Basement Chat certificate</title>
+  <title>Install the basement certificate</title>
+  <link rel="stylesheet" href="./controls.css">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./install.css">
 </head>
 <body>
   <header class="bar">
     <div class="mark" aria-hidden="true"><span></span></div>
     <div class="title">
       <h1>Certificate</h1>
-      <p id="state" class="state">loading</p>
+      <p id="state" class="state">reading the server identity</p>
     </div>
-    <a class="ghost" href="./">Chat</a>
+    <a class="popit-button surface" data-contour="card" href="./"><span>Back to the chat</span></a>
   </header>
 
-  <main class="log">
-    <article class="msg">
-      <div class="body">
-A device that has not installed this certificate refuses the chat address with a certificate error.
-That is expected, not a fault: the certificate is made on this machine, so no platform trusts it until
-it is installed. Download it, install it, then reload.</div>
-      <a class="stamp" href="./basement-chat.cer">Download basement-chat.cer</a>
-    </article>
+  <main class="steps">
+    <noscript>
+      This page reads the certificate identity with JavaScript and cannot do that with scripts
+      turned off. The download still works: use the file at the path printed by the server.
+    </noscript>
+
+    <p>
+      This machine signs its own certificate, so a device that has not installed it sees a warning.
+      That warning is the expected answer, not a fault. Install the file once, reload the chat, and
+      the warning is gone.
+    </p>
+
+    <div class="act">
+      <a class="popit-button surface" data-contour="card" href="./basement-chat.cer" download="basement-chat.cer"><span>Download the certificate</span></a>
+    </div>
+    <p class="fine">Same bytes, no other route: <code>/basement-chat.cer</code> over this TLS listener only.</p>
 
     <article class="msg">
-      <div class="body"><strong>Identity</strong></div>
-      <time class="stamp" id="sha256">sha256</time>
-      <time class="stamp" id="blake3">blake3</time>
-      <time class="stamp" id="san">names</time>
+      <div class="body"><strong>Identity of the file you are installing</strong></div>
+      <span id="sha256" class="ident">sha256</span>
+      <span id="blake3" class="ident">blake3</span>
+      <span id="san" class="ident">names</span>
+      <span id="file" class="ident">file path</span>
     </article>
 
-    <article class="msg">
-      <div class="body"><strong>If the download above needs trust it does not have</strong>
-The same bytes are a file on this machine, at the path below. Copy it out of band and install it the
-same way. There is no unencrypted listener: this surface is TLS only.</div>
-      <time class="stamp" id="file">file path</time>
-    </article>
+    <h2>iPhone and iPad</h2>
+    <ol>
+      <li>Open this page in <strong>Safari</strong>. Chrome on iOS cannot install a profile.</li>
+      <li>Tap <em>Download the certificate</em>, then <em>Allow</em> when Safari asks to download a profile.</li>
+      <li>Open <em>Settings</em>. <em>Profile Downloaded</em> is at the top. Tap it, tap <em>Install</em>, enter the passcode, tap <em>Install</em> twice, then <em>Done</em>.</li>
+      <li>Open <em>Settings &rsaquo; General &rsaquo; About &rsaquo; Certificate Trust Settings</em> and switch on <em>basement-chat</em>.</li>
+      <li>If <em>Profile Downloaded</em> is not there, open <em>Files &rsaquo; Downloads</em> and tap <code>basement-chat.cer</code>; that starts step 3.</li>
+    </ol>
+    <p class="fine">
+      If <em>Certificate Trust Settings</em> shows no entry, the device is on iOS 18.0 or 18.1, where
+      that screen loses manually installed roots; 18.2 and later show it again.
+    </p>
 
-    <article class="msg">
-      <div class="body"><strong>iPhone</strong>
-Open this page, choose Advanced then Proceed at the warning, download the certificate, then Settings,
-General, VPN and Device Management to install the profile.</div>
-    </article>
+    <h2>Android</h2>
+    <ol>
+      <li>Tap <em>Download the certificate</em> and keep the file.</li>
+      <li>Open <em>Settings &rsaquo; Security &rsaquo; Advanced &rsaquo; Encryption &amp; credentials &rsaquo; Install a certificate &rsaquo; CA certificate</em>. Samsung and some others put it under <em>Security &amp; privacy &rsaquo; More security settings &rsaquo; Encryption &amp; credentials</em>, and stock Android 14+ under <em>Security &amp; privacy &rsaquo; More security settings</em>.</li>
+      <li>Choose <em>Install anyway</em>, then pick <code>basement-chat.cer</code> from Downloads.</li>
+      <li>Chrome and the system browser now accept the chat. Firefox keeps its own store and asks separately.</li>
+    </ol>
 
-    <article class="msg">
-      <div class="body"><strong>Android</strong>
-Proceed at the warning, download the certificate, then Settings, Security, Encryption and credentials,
-Install a certificate, CA certificate, and pick the downloaded file.</div>
-    </article>
+    <h2>Windows, on this machine</h2>
+    <ol>
+      <li>The server already added this certificate to your own root store at startup, so a browser here opens the chat with no warning.</li>
+      <li>To do it by hand elsewhere: double-click the file, <em>Install Certificate</em>, <em>Current User</em>, <em>Place all certificates in the following store</em>, <em>Trusted Root Certification Authorities</em>.</li>
+    </ol>
 
-    <article class="msg">
-      <div class="body"><strong>One step is yours alone</strong>
-Enabling full trust for the profile, under Settings, General, About, Certificate Trust Settings, is not
-something this page or this server can do. No profile is installed on any device by this server.</div>
-    </article>
-
-    <article class="msg">
-      <div class="body"><strong>This computer</strong>
-The server adds the same certificate to the current user's root store at startup, so a browser here
-opens the chat without a warning.</div>
-    </article>
+    <h2>What this server will not do</h2>
+    <p>
+      It does not install a profile on any device, and it cannot turn on full trust for you. That
+      switch is the one step only you can perform, on the device, in its own settings.
+    </p>
+    <p class="fine">
+      Compare the fingerprint above with the one the server prints when it starts. The page cannot
+      prove its own certificate; the installed certificate is the proof.
+    </p>
   </main>
 
   <script src="./install.js"></script>
+  <script type="module" src="./contour-boot.js"></script>
 </body>
 </html>

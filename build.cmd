@@ -1,5 +1,10 @@
 @echo off
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
 cd /d "%~dp0"
+rem The contour, the control sheet and the measured outline are the family's, copied here at build time
+rem rather than edited: a local copy that drifts from popit-shell is family-devkits-do-not-drift.
+if exist "..\..\..\popit-shell\ui\controls.css" copy /Y "..\..\..\popit-shell\ui\controls.css" web\controls.css >nul
+if exist "..\..\..\popit-shell\ui\contour.js" copy /Y "..\..\..\popit-shell\ui\contour.js" web\contour.js >nul
+if exist "..\..\..\popit-shell\contour.json" copy /Y "..\..\..\popit-shell\contour.json" web\contour.json >nul
 cl /nologo /O2 /W3 /EHsc /std:c++17 /D_CRT_SECURE_NO_WARNINGS /utf-8 /Fe:basement-chat.exe server\basement_chat.cpp ^
   /link ws2_32.lib secur32.lib crypt32.lib advapi32.lib winhttp.lib user32.lib

@@ -220,6 +220,14 @@ clear.addEventListener('click', async function () {
   if (response.ok) { await history(); stateLine.textContent = modelName || 'ready'; }
 });
 
+// Every boot call is bounded: a fetch that never answers left the header saying "connecting" with
+// nothing to act on, which reads as a dead app rather than a refused one.
+function soon(promise, ms, what) {
+  return Promise.race([promise, new Promise(function (_, reject) {
+    setTimeout(function () { reject(new Error(what + " did not answer in " + ms + "ms")); }, ms);
+  })]);
+}
+
 async function boot() {
   if (location.protocol !== 'https:') {
     stateLine.textContent = 'connection refused';
@@ -228,14 +236,17 @@ async function boot() {
     return;
   }
   try {
-    await identity();
-    const health = await fetch('/health', { cache: 'no-store' }).then(readJson);
+    stateLine.textContent = 'reading identity';
+    await soon(identity(), 8000, 'identity');
+    stateLine.textContent = 'reading health';
+    const health = await soon(fetch('/health', { cache: 'no-store' }).then(readJson), 8000, 'health');
     modelName = health.model || '';
-    await history();
+    stateLine.textContent = 'reading history';
+    await soon(history(), 8000, 'history');
     stateLine.textContent = modelName || 'no model configured';
     if (!health.key) systemLine('The server has no model key yet.', 'model-key-absent');
   } catch (error) {
-    stateLine.textContent = 'offline';
+    stateLine.textContent = 'offline: ' + error.message;
     systemLine('Could not reach the server: ' + error.message);
   }
   if ('serviceWorker' in navigator) {

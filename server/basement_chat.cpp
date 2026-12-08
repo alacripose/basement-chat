@@ -1272,6 +1272,11 @@ static Reply route(const Request& request) {
         {"/install", "install.html", "text/html; charset=utf-8", false},
         {"/install.html", "install.html", "text/html; charset=utf-8", false},
         {"/install.js", "install.js", "text/javascript; charset=utf-8", true},
+        {"/controls.css", "controls.css", "text/css; charset=utf-8", true},
+        {"/contour.js", "contour.js", "text/javascript; charset=utf-8", true},
+        {"/contour.json", "contour.json", "application/json; charset=utf-8", true},
+        {"/contour-boot.js", "contour-boot.js", "text/javascript; charset=utf-8", true},
+        {"/install.css", "install.css", "text/css; charset=utf-8", true},
     };
     for (const Asset& asset : assets) {
         if (request.path != asset.path) continue;

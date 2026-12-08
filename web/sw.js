@@ -4,9 +4,9 @@
 // fixed on disk kept being answered by the old script out of the cache while the network and curl both
 // read the new one; the page then reported "identity unreadable" and the digests never rendered.
 // The cache name is the version, and activate deletes only names that differ, so the string changes here.
-const SHELL = 'basement-chat-v3';
+const SHELL = 'basement-chat-v5';
 const FILES = ['/', '/styles.css', '/app.js', '/icon.svg', '/manifest.webmanifest'];
-const UNCACHED = ['/install', '/install.js', '/identity.json', '/health', '/basement-chat.cer', '/ca.cer'];
+const UNCACHED = ['/install', '/install.js', '/install.css', '/contour-boot.js', '/identity.json', '/health', '/basement-chat.cer', '/ca.cer'];
 
 self.addEventListener('install', function (event) {
   event.waitUntil(caches.open(SHELL).then(function (cache) { return cache.addAll(FILES); }));
