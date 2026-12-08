@@ -1,0 +1,39 @@
+'use strict';
+
+// v3: the install surface is never cached. v2 cached /install and /install.js, so a page that had been
+// fixed on disk kept being answered by the old script out of the cache while the network and curl both
+// read the new one; the page then reported "identity unreadable" and the digests never rendered.
+// The cache name is the version, and activate deletes only names that differ, so the string changes here.
+const SHELL = 'basement-chat-v3';
+const FILES = ['/', '/styles.css', '/app.js', '/icon.svg', '/manifest.webmanifest'];
+const UNCACHED = ['/install', '/install.js', '/identity.json', '/health', '/basement-chat.cer', '/ca.cer'];
+
+self.addEventListener('install', function (event) {
+  event.waitUntil(caches.open(SHELL).then(function (cache) { return cache.addAll(FILES); }));
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', function (event) {
+  event.waitUntil(
+    caches.keys().then(function (keys) {
+      return Promise.all(keys.filter(function (key) { return key !== SHELL; })
+        .map(function (key) { return caches.delete(key); }));
+    })
+  );
+  self.clients.claim();
+});
+
+self.addEventListener('fetch', function (event) {
+  if (event.request.method !== 'GET') return;
+  const url = new URL(event.request.url);
+  if (url.origin !== location.origin) return;
+  if (url.pathname.startsWith('/api/') || UNCACHED.indexOf(url.pathname) !== -1) return;
+  event.respondWith(
+    fetch(event.request).then(function (response) {
+      if (!response.ok) return response;
+      const copy = response.clone();
+      caches.open(SHELL).then(function (cache) { cache.put(event.request, copy); });
+      return response;
+    }).catch(function () { return caches.match(event.request); })
+  );
+});

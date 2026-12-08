@@ -1,0 +1,246 @@
+'use strict';
+
+const log = document.getElementById('log');
+const stateLine = document.getElementById('state');
+const form = document.getElementById('composer');
+const input = document.getElementById('text');
+const send = document.getElementById('send');
+const originLine = document.getElementById('origin');
+const printLine = document.getElementById('print');
+const clear = document.getElementById('clear');
+const fileInput = document.getElementById('file');
+const attachment = document.getElementById('attachment');
+const attachmentImg = document.getElementById('attachment-img');
+const attachmentDrop = document.getElementById('attachment-drop');
+
+let busy = false;
+let modelName = '';
+let pendingImage = '';
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function render(text) {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const fragment = document.createDocumentFragment();
+  for (const part of parts) {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      fragment.appendChild(el('strong', null, part.slice(2, -2)));
+    } else if (part.startsWith('`') && part.endsWith('`')) {
+      fragment.appendChild(el('code', null, part.slice(1, -1)));
+    } else if (part) {
+      fragment.appendChild(document.createTextNode(part));
+    }
+  }
+  return fragment;
+}
+
+function bubble(role, text, at, model, picture) {
+  const row = el('article', 'msg ' + role);
+  if (picture) {
+    const img = el('img', 'shot');
+    img.src = picture;
+    img.alt = 'Picture sent with this message';
+    row.appendChild(img);
+  }
+  const body = el('div', 'body');
+  if (role === 'assistant') body.appendChild(render(text));
+  else body.textContent = text;
+  row.appendChild(body);
+  const stamp = [];
+  if (model) stamp.push(model);
+  if (at) {
+    const time = new Date(at);
+    if (!isNaN(time)) stamp.push(time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  }
+  if (stamp.length) row.appendChild(el('time', 'stamp', stamp.join(' · ')));
+  log.appendChild(row);
+  return row;
+}
+
+function systemLine(text, code) {
+  const row = el('article', 'msg system');
+  row.appendChild(el('div', 'body', text));
+  if (code) row.appendChild(el('span', 'mono code', code));
+  log.appendChild(row);
+}
+
+function scroll() {
+  window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+}
+
+function setBusy(value) {
+  busy = value;
+  send.disabled = value;
+  input.disabled = value;
+  send.textContent = value ? 'Thinking' : 'Send';
+}
+
+async function readJson(response) {
+  const text = await response.text();
+  try { return JSON.parse(text); } catch (error) { return { detail: text.slice(0, 400) }; }
+}
+
+function downscale(file) {
+  return new Promise(function (resolve, reject) {
+    const reader = new FileReader();
+    reader.onerror = function () { reject(new Error('could not read the picture')); };
+    reader.onload = function () {
+      const img = new Image();
+      img.onerror = function () { reject(new Error('could not decode the picture')); };
+      img.onload = function () {
+        const limit = 1280;
+        const scale = Math.min(1, limit / Math.max(img.width, img.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', 0.82));
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function identity() {
+  const response = await fetch('/identity.json', { cache: 'no-store' });
+  if (!response.ok) throw new Error('identity ' + response.status);
+  const data = await readJson(response);
+  originLine.textContent = data.origin || location.host;
+  if (data.fingerprint_sha256) {
+    printLine.textContent = data.fingerprint_sha256.slice(0, 16);
+    printLine.title = 'Certificate SHA-256: ' + data.fingerprint_sha256;
+  }
+  return data;
+}
+
+async function history() {
+  const response = await fetch('/api/history', { cache: 'no-store' });
+  if (!response.ok) throw new Error('history ' + response.status);
+  const data = await readJson(response);
+  log.innerHTML = '';
+  for (const message of data.messages || []) {
+    bubble(message.role, message.content, message.at, message.model);
+  }
+  scroll();
+}
+
+async function sendText(text) {
+  if (busy) return;
+  const clean = text.trim();
+  if (!clean) return;
+  const picture = pendingImage;
+  bubble('user', clean, null, null, picture);
+  input.value = '';
+  input.style.height = 'auto';
+  pendingImage = '';
+  attachment.hidden = true;
+  attachmentImg.removeAttribute('src');
+  setBusy(true);
+  try {
+    const body = { text: clean };
+    if (picture) body.image = picture;
+    const response = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const data = await readJson(response);
+    if (!response.ok) {
+      if (data.error === 'model-key-absent') {
+        systemLine('The server has no model key yet.', data.error);
+      } else {
+        systemLine('No answer: ' + (data.detail || data.error || response.status), data.error);
+      }
+      return;
+    }
+    if (data.model) {
+      modelName = data.model;
+      stateLine.textContent = data.model;
+    }
+    bubble('assistant', data.reply, data.at, data.model);
+    scroll();
+  } catch (error) {
+    systemLine('The request failed: ' + error.message);
+  } finally {
+    setBusy(false);
+    input.focus();
+  }
+}
+
+form.addEventListener('submit', function (event) {
+  event.preventDefault();
+  sendText(input.value);
+});
+
+input.addEventListener('keydown', function (event) {
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault();
+    sendText(input.value);
+  }
+});
+
+input.addEventListener('input', function () {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 160) + 'px';
+});
+
+fileInput.addEventListener('change', async function () {
+  const chosen = fileInput.files && fileInput.files[0];
+  if (!chosen) return;
+  try {
+    pendingImage = await downscale(chosen);
+    attachmentImg.src = pendingImage;
+    attachment.hidden = false;
+    input.focus();
+  } catch (error) {
+    systemLine('The picture could not be attached: ' + error.message);
+  }
+  fileInput.value = '';
+});
+
+attachmentDrop.addEventListener('click', function () {
+  pendingImage = '';
+  attachment.hidden = true;
+  attachmentImg.removeAttribute('src');
+});
+
+clear.addEventListener('click', async function () {
+  if (!confirm('Clear the whole conversation?')) return;
+  const response = await fetch('/api/clear', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirm: 'clear' })
+  });
+  if (response.ok) { await history(); stateLine.textContent = modelName || 'ready'; }
+});
+
+async function boot() {
+  if (location.protocol !== 'https:') {
+    stateLine.textContent = 'connection refused';
+    systemLine('This page only works over https. Nothing was sent.', 'origin-not-https');
+    setBusy(true);
+    return;
+  }
+  try {
+    await identity();
+    const health = await fetch('/health', { cache: 'no-store' }).then(readJson);
+    modelName = health.model || '';
+    await history();
+    stateLine.textContent = modelName || 'no model configured';
+    if (!health.key) systemLine('The server has no model key yet.', 'model-key-absent');
+  } catch (error) {
+    stateLine.textContent = 'offline';
+    systemLine('Could not reach the server: ' + error.message);
+  }
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(function () {});
+  }
+}
+
+boot();

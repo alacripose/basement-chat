@@ -1,0 +1,13 @@
+{
+  "name": "Basement Chat",
+  "short_name": "Basement",
+  "description": "A private chat for organizing the basement, served over TLS from the owner's machine.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0c0e11",
+  "theme_color": "#0c0e11",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
