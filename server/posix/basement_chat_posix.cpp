@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <openssl/err.h>
@@ -592,16 +593,230 @@ static bool deepseek_call(const std::string& key, const std::string& request_jso
     return true;
 }
 
-static std::string build_upstream_body(const std::vector<std::string>& rows,
-                                       const std::string& text,
-                                       const std::string& image) {
-    std::string body = "{\"model\":\"" + std::string(kModel) +
-                       "\",\"stream\":false,\"max_tokens\":1200,\"messages\":[";
+// The harness acts on the machine it runs on. These are the tool definitions sent upstream; the
+// server executes them as root on the Debian host, so the assistant can read, write and run anything
+// there — including this server's own source, its unit file and its binary — instead of telling the
+// owner it has no access. Every call is stored as a row with its own digest.
+static const char* kToolsJson =
+    "[{\"type\":\"function\",\"function\":{\"name\":\"sh\",\"description\":\"Run a shell command "
+    "on the Debian host as root through bash (60s limit, stdout and stderr together). Use it for the "
+    "machine: packages, services, files, logs, git, builds, the CUA display.\",\"parameters\":{\"type\":\"object\","
+    "\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file on "
+    "the Debian host.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"limit\":{\"type\":\"number\"}},\"required\":[\"path\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"description\":\"Write a text file "
+    "on the Debian host, creating its parent directory.\",\"parameters\":{\"type\":\"object\","
+    "\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\",\"content\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"desktop\",\"description\":\"Run a shell command "
+    "on the owner's Windows machine. That shell is the desktop's own WSL, so the drives are at /mnt/c, "
+    "/mnt/d and /mnt/f, and Windows programs run from it (cmd.exe /c, powershell.exe -NoProfile -Command). "
+    "Reaches the desktop through the reverse tunnel on 127.0.0.1:2222.\",\"parameters\":{\"type\":\"object\","
+    "\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]" ;
+
+static const char* kToolPreamble =
+    "You can act on this machine through the tools in this request: sh, read_file, write_file. The "
+    "host is Debian, you are root, and the whole machine is yours to inspect and change, including "
+    "this harness's own source under /srv/basement-chat/server/posix, its unit file and its binary. "
+    "Every call is recorded. Use the tools instead of asking the owner to run something for you. The "
+    "desktop tool runs commands on the owner's Windows machine, where the drives are /mnt/c, /mnt/d and "
+    "/mnt/f and where powershell.exe and cmd.exe are available.";
+
+// A small JSON reader is enough here: the response carries choices[0].message with an optional
+// tool_calls array whose function.arguments is itself a JSON string.
+struct Jv {
+    char t = 'n';  // 's' string, 'o' object, 'a' array, 'n' other
+    std::string s;
+    std::vector<std::pair<std::string, Jv>> o;
+    std::vector<Jv> a;
+    const Jv* get(const std::string& key) const {
+        for (const auto& kv : o)
+            if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+};
+
+static void jskip(const std::string& b, size_t& i) {
+    while (i < b.size() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r')) ++i;
+}
+
+static bool jstring(const std::string& b, size_t& i, std::string& out) {
+    if (i >= b.size() || b[i] != '"') return false;
+    ++i;
+    out.clear();
+    while (i < b.size()) {
+        char c = b[i++];
+        if (c == '"') return true;
+        if (c != '\\') { out += c; continue; }
+        if (i >= b.size()) return false;
+        char e = b[i++];
+        if (e == 'n') out += '\n';
+        else if (e == 't') out += '\t';
+        else if (e == 'r') out += '\r';
+        else if (e == 'b') out += '\b';
+        else if (e == 'f') out += '\f';
+        else if (e == 'u') {
+            if (i + 4 > b.size()) return false;
+            unsigned code = strtoul(b.substr(i, 4).c_str(), nullptr, 16);
+            i += 4;
+            if (code < 0x80) out += static_cast<char>(code);
+            else if (code < 0x800) {
+                out += static_cast<char>(0xC0 | (code >> 6));
+                out += static_cast<char>(0x80 | (code & 0x3F));
+            } else {
+                out += static_cast<char>(0xE0 | (code >> 12));
+                out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+                out += static_cast<char>(0x80 | (code & 0x3F));
+            }
+        } else out += e;
+    }
+    return false;
+}
+
+static bool jparse(const std::string& b, size_t& i, Jv& v);
+
+static bool jarray(const std::string& b, size_t& i, Jv& v) {
+    v.t = 'a';
+    ++i;
+    jskip(b, i);
+    if (i < b.size() && b[i] == ']') { ++i; return true; }
+    while (i < b.size()) {
+        Jv child;
+        if (!jparse(b, i, child)) return false;
+        v.a.push_back(std::move(child));
+        jskip(b, i);
+        if (i < b.size() && b[i] == ',') { ++i; continue; }
+        if (i < b.size() && b[i] == ']') { ++i; return true; }
+        return false;
+    }
+    return false;
+}
+
+static bool jobject(const std::string& b, size_t& i, Jv& v) {
+    v.t = 'o';
+    ++i;
+    jskip(b, i);
+    if (i < b.size() && b[i] == '}') { ++i; return true; }
+    while (i < b.size()) {
+        std::string key;
+        jskip(b, i);
+        if (!jstring(b, i, key)) return false;
+        jskip(b, i);
+        if (i >= b.size() || b[i] != ':') return false;
+        ++i;
+        Jv child;
+        if (!jparse(b, i, child)) return false;
+        v.o.emplace_back(key, std::move(child));
+        jskip(b, i);
+        if (i < b.size() && b[i] == ',') { ++i; continue; }
+        if (i < b.size() && b[i] == '}') { ++i; return true; }
+        return false;
+    }
+    return false;
+}
+
+static bool jparse(const std::string& b, size_t& i, Jv& v) {
+    jskip(b, i);
+    if (i >= b.size()) return false;
+    if (b[i] == '"') { v.t = 's'; return jstring(b, i, v.s); }
+    if (b[i] == '{') return jobject(b, i, v);
+    if (b[i] == '[') return jarray(b, i, v);
+    v.t = 'n';
+    size_t from = i;
+    while (i < b.size() && b[i] != ',' && b[i] != '}' && b[i] != ']' && b[i] != ' ' && b[i] != '\n') ++i;
+    v.s = b.substr(from, i - from);
+    return true;
+}
+
+static std::string sh_run(const std::string& command, int& code) {
+    std::string quoted = "'";
+    for (char c : command) {
+        if (c == '\'') quoted += "'\\''";
+        else quoted += c;
+    }
+    quoted += "'";
+    std::string full = "timeout 60 sh -lc " + quoted + " 2>&1";
+    FILE* pipe = popen(full.c_str(), "r");
+    if (!pipe) { code = -1; return "the shell could not be started"; }
+    std::string out;
+    char buffer[4096];
+    while (fgets(buffer, sizeof buffer, pipe) && out.size() < 6000) out += buffer;
+    int status = pclose(pipe);
+    code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return out;
+}
+
+// Executes one call and returns the text the model receives. `record` is what the store keeps: the
+// operation, its arguments and its outcome digest, so an action can be audited without the whole output.
+static std::string tool_call(const std::string& name, const std::string& args_json, std::string& record) {
+    size_t at = 0;
+    Jv args;
+    if (!jparse(args_json, at, args)) args = Jv();
+    std::string path, command, content;
+    if (const Jv* p = args.get("path"); p && p->t == 's') path = p->s;
+    if (const Jv* c = args.get("command"); c && c->t == 's') command = c->s;
+    if (const Jv* c = args.get("content"); c && c->t == 's') content = c->s;
+    int code = 0;
+    std::string out;
+    if (name == "sh") {
+        out = sh_run(command, code);
+        record = "sh exit " + std::to_string(code) + " :: " + command.substr(0, 400);
+    } else if (name == "desktop") {
+        // The desktop reaches this host over ssh; a reverse tunnel from its WSL back to loopback 2222 gives
+        // the harness the same shell, with the owner's drives under /mnt and Windows programs in reach.
+        std::string remote = "'";
+        for (char c : command) {
+            if (c == '\'') remote += "'\\''";
+            else remote += c;
+        }
+        remote += "'";
+        out = sh_run("ssh -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no "
+                     "-o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 "
+                     "-i /root/.ssh/desktop_ed25519 root@127.0.0.1 " + remote,
+                     code);
+        record = "desktop exit " + std::to_string(code) + " :: " + command.substr(0, 400);
+    } else if (name == "read_file") {
+        if (!read_file(path, out)) { code = 1; out = "cannot read " + path; }
+        record = "read_file exit " + std::to_string(code) + " :: " + path;
+    } else if (name == "write_file") {
+        std::string dir = path;
+        size_t slash = dir.find_last_of('/');
+        if (slash != std::string::npos) {
+            dir = dir.substr(0, slash);
+            sh_run("mkdir -p " + dir, code);
+        }
+        bool ok = write_file(path, content);
+        code = ok ? 0 : 1;
+        out = ok ? "wrote " + std::to_string(content.size()) + " bytes to " + path : "cannot write " + path;
+        record = "write_file exit " + std::to_string(code) + " :: " + path;
+    } else {
+        code = 2;
+        out = "no such tool: " + name;
+        record = "refused unknown tool :: " + name;
+    }
+    record += " :: sha256:" + sha256_hex(out);
+    return out.empty() ? std::string("(no output)") : out;
+}
+
+static const char* kSelfEditNote =
+    "/srv/basement-chat/server/posix holds this harness's source; /etc/systemd/system/popit-basement-chat.service "
+    "its unit; /srv/basement-chat/basement-chat-posix its binary. Rebuilding is "
+    "g++ -O2 -std=c++17 -Wall -o /srv/basement-chat/basement-chat-posix.new *.cpp -lssl -lcrypto -lsqlite3 -pthread "
+    "then install and systemctl restart popit-basement-chat.";
+
+static std::string build_messages(const std::vector<std::string>& rows,
+                                  const std::string& text,
+                                  const std::string& image) {
+    std::string out;
     bool first = true;
     if (!g_contract_text.empty()) {
-        body += "{\"role\":\"system\",\"content\":\"" + json_escape(g_contract_text) + "\"}";
+        out += "{\"role\":\"system\",\"content\":\"" + json_escape(g_contract_text) + "\"}";
         first = false;
     }
+    if (!first) out += ",";
+    out += "{\"role\":\"system\",\"content\":\"" +
+           json_escape(std::string(kToolPreamble) + " " + kSelfEditNote) + "\"}";
     size_t used = 0;
     for (const std::string& row : rows) {
         std::string role, content;
@@ -610,20 +825,22 @@ static std::string build_upstream_body(const std::vector<std::string>& rows,
         if (content.size() > 4000) content = content.substr(content.size() - 4000);
         if (used + content.size() > 24000) break;
         used += content.size();
-        if (!first) body += ",";
-        first = false;
-        body += "{\"role\":\"" + role + "\",\"content\":\"" + json_escape(content) + "\"}";
+        out += ",{\"role\":\"" + role + "\",\"content\":\"" + json_escape(content) + "\"}";
     }
-    if (!first) body += ",";
     if (image.empty()) {
-        body += "{\"role\":\"user\",\"content\":\"" + json_escape(text) + "\"}";
+        out += ",{\"role\":\"user\",\"content\":\"" + json_escape(text) + "\"}";
     } else {
-        body += "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
-                json_escape(text) + "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"" +
-                image + "\"}}]}";
+        out += ",{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
+               json_escape(text) + "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"" +
+               image + "\"}}]}";
     }
-    body += "]}";
-    return body;
+    return out;
+}
+
+static std::string wrap_body(const std::string& messages) {
+    return "{\"model\":\"" + std::string(kModel) +
+           "\",\"stream\":false,\"max_tokens\":1200,\"tools\":" + std::string(kToolsJson) +
+           ",\"messages\":[" + messages + "]}";
 }
 
 static Reply handle_api_chat(const Request& request) {
@@ -675,47 +892,101 @@ static Reply handle_api_chat(const Request& request) {
                                     " cannot be opened; the history would not be kept, so the message is refused");
         return reply;
     }
-    std::string payload = build_upstream_body(history_rows(24), text, image);
+    std::string messages = build_messages(history_rows(24), text, image);
     // The free TokenRouter route admits a request only while its cache-aware engine has room: a cold request
     // under load is refused with 429 "cache-only admission rejected ...", and the same model answers 200 a
     // moment later. Three attempts ride that out; the request stays open, so the page stays pending.
     const int kAttempts = 3;
     std::string content, model, request_id, detail;
     int attempt = 0;
-    bool answered = false;
-    for (attempt = 1; attempt <= kAttempts; ++attempt) {
-        upstream_body.clear();
-        upstream_status = 0;
-        failure.clear();
-        detail.clear();
-        if (!deepseek_call(key, payload, upstream_body, upstream_status, failure)) {
-            if (attempt < kAttempts) { std::this_thread::sleep_for(std::chrono::seconds(2)); continue; }
-            reply.status = 502;
-            reply.body = json_error("model-unreachable",
-                                    failure + ", " + std::to_string(kAttempts) + " attempt(s)");
-            return reply;
-        }
-        content.clear();
-        size_t choices = key_position(upstream_body, "choices", 0);
-        size_t message = choices == std::string::npos ? std::string::npos
-                                                      : key_position(upstream_body, "message", choices);
-        size_t content_at = message == std::string::npos ? std::string::npos
-                                                         : key_position(upstream_body, "content", message);
-        bool has_content = content_at != std::string::npos &&
-                           read_json_string(upstream_body, content_at, content);
-        if (upstream_status == 200 && has_content) {
-            answered = true;
+    bool answered = false, exhausted = false;
+    int rounds = 0;
+    // Each round is one model turn. A round that asks for tools executes them and asks again with their
+    // output; six rounds is the bound, so a loop cannot run forever inside one page request.
+    for (rounds = 1; rounds <= 6 && !answered && !exhausted; ++rounds) {
+        std::string payload = wrap_body(messages);
+        bool reached = false;
+        for (attempt = 1; attempt <= kAttempts && !reached; ++attempt) {
+            upstream_body.clear();
+            upstream_status = 0;
+            failure.clear();
+            detail.clear();
+            if (!deepseek_call(key, payload, upstream_body, upstream_status, failure)) {
+                if (attempt < kAttempts) { std::this_thread::sleep_for(std::chrono::seconds(2)); continue; }
+                reply.status = 502;
+                reply.body = json_error("model-unreachable",
+                                        failure + ", " + std::to_string(kAttempts) + " attempt(s)");
+                return reply;
+            }
+            if (upstream_status == 200) { reached = true; break; }
+            json_field(upstream_body, "message", detail);
+            if (detail.empty()) detail = upstream_body.substr(0, 400);
+            bool admission = upstream_status == 429 || upstream_status == 502 || upstream_status == 503 ||
+                             detail.find("cache-only admission") != std::string::npos;
+            if (admission && attempt < kAttempts) {
+                std::this_thread::sleep_for(std::chrono::seconds(2 * attempt));
+                continue;
+            }
             break;
         }
-        json_field(upstream_body, "message", detail);
-        if (detail.empty()) detail = upstream_body.substr(0, 400);
-        bool admission = upstream_status == 429 || upstream_status == 502 || upstream_status == 503 ||
-                         detail.find("cache-only admission") != std::string::npos;
-        if (admission && attempt < kAttempts) {
-            std::this_thread::sleep_for(std::chrono::seconds(2 * attempt));
+        if (!reached) { exhausted = true; break; }
+        size_t at = 0;
+        Jv root;
+        if (!jparse(upstream_body, at, root)) {
+            exhausted = true;
+            detail = "the response is not JSON";
+            break;
+        }
+        const Jv* choices = root.get("choices");
+        const Jv* message = (choices && choices->t == 'a' && !choices->a.empty())
+                                ? choices->a[0].get("message")
+                                : nullptr;
+        if (!message) {
+            exhausted = true;
+            detail = "the response carries no message";
+            break;
+        }
+        const Jv* said = message->get("content");
+        content.clear();
+        if (said && said->t == 's') content = said->s;
+        const Jv* calls = message->get("tool_calls");
+        if (calls && calls->t == 'a' && !calls->a.empty()) {
+            // The assistant's own tool-call message goes back upstream unchanged, or the next turn has no
+            // record of what it asked for.
+            std::string assistant = "{\"role\":\"assistant\",\"content\":";
+            assistant += (said && said->t == 's') ? ("\"" + json_escape(said->s) + "\"") : "null";
+            assistant += ",\"tool_calls\":[";
+            for (size_t k = 0; k < calls->a.size(); ++k) {
+                const Jv& call = calls->a[k];
+                const Jv* id = call.get("id");
+                const Jv* fn = call.get("function");
+                const Jv* nm = fn ? fn->get("name") : nullptr;
+                const Jv* ag = fn ? fn->get("arguments") : nullptr;
+                if (k) assistant += ",";
+                assistant += "{\"id\":\"" + json_escape(id && id->t == 's' ? id->s : "") +
+                             "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                             json_escape(nm && nm->t == 's' ? nm->s : "") + "\",\"arguments\":\"" +
+                             json_escape(ag && ag->t == 's' ? ag->s : "{}") + "\"}}";
+            }
+            assistant += "]}";
+            messages += "," + assistant;
+            for (const Jv& call : calls->a) {
+                const Jv* id = call.get("id");
+                const Jv* fn = call.get("function");
+                const Jv* nm = fn ? fn->get("name") : nullptr;
+                const Jv* ag = fn ? fn->get("arguments") : nullptr;
+                std::string call_id = id && id->t == 's' ? id->s : "";
+                std::string name = nm && nm->t == 's' ? nm->s : "";
+                std::string arguments = ag && ag->t == 's' ? ag->s : "{}";
+                std::string record;
+                std::string result = tool_call(name, arguments, record);
+                store_row("tool", record + "\n" + result.substr(0, 2000), kModel, call_id);
+                messages += ",{\"role\":\"tool\",\"tool_call_id\":\"" + json_escape(call_id) +
+                            "\",\"content\":\"" + json_escape(result) + "\"}";
+            }
             continue;
         }
-        break;
+        answered = true;
     }
     if (!answered) {
         reply.status = 502;
