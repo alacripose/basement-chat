@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -622,29 +623,57 @@ static Reply handle_api_chat(const Request& request) {
         return reply;
     }
     std::string payload = build_upstream_body(history_rows(24), text, image);
-    if (!deepseek_call(key, payload, upstream_body, upstream_status, failure)) {
-        reply.status = 502;
-        reply.body = json_error("model-unreachable", failure);
-        return reply;
-    }
-    std::string content;
-    size_t choices = key_position(upstream_body, "choices", 0);
-    size_t message = choices == std::string::npos ? std::string::npos
-                                                  : key_position(upstream_body, "message", choices);
-    size_t content_at = message == std::string::npos ? std::string::npos
-                                                     : key_position(upstream_body, "content", message);
-    bool has_content = content_at != std::string::npos &&
-                       read_json_string(upstream_body, content_at, content);
-    if (upstream_status != 200 || !has_content) {
-        std::string detail;
+    // The free TokenRouter route admits a request only while its cache-aware engine has room: a cold request
+    // under load is refused with 429 "cache-only admission rejected ...", and the same model answers 200 a
+    // moment later. Three attempts ride that out; the request stays open, so the page stays pending.
+    const int kAttempts = 3;
+    std::string content, model, request_id, detail;
+    int attempt = 0;
+    bool answered = false;
+    for (attempt = 1; attempt <= kAttempts; ++attempt) {
+        upstream_body.clear();
+        upstream_status = 0;
+        failure.clear();
+        detail.clear();
+        if (!deepseek_call(key, payload, upstream_body, upstream_status, failure)) {
+            if (attempt < kAttempts) { std::this_thread::sleep_for(std::chrono::seconds(2)); continue; }
+            reply.status = 502;
+            reply.body = json_error("model-unreachable",
+                                    failure + ", " + std::to_string(kAttempts) + " attempt(s)");
+            return reply;
+        }
+        content.clear();
+        size_t choices = key_position(upstream_body, "choices", 0);
+        size_t message = choices == std::string::npos ? std::string::npos
+                                                      : key_position(upstream_body, "message", choices);
+        size_t content_at = message == std::string::npos ? std::string::npos
+                                                         : key_position(upstream_body, "content", message);
+        bool has_content = content_at != std::string::npos &&
+                           read_json_string(upstream_body, content_at, content);
+        if (upstream_status == 200 && has_content) {
+            answered = true;
+            break;
+        }
         json_field(upstream_body, "message", detail);
         if (detail.empty()) detail = upstream_body.substr(0, 400);
+        bool admission = upstream_status == 429 || upstream_status == 502 || upstream_status == 503 ||
+                         detail.find("cache-only admission") != std::string::npos;
+        if (admission && attempt < kAttempts) {
+            std::this_thread::sleep_for(std::chrono::seconds(2 * attempt));
+            continue;
+        }
+        break;
+    }
+    if (!answered) {
         reply.status = 502;
-        reply.body = json_error("tokenrouter-refused",
-                                "status " + std::to_string(upstream_status) + ": " + detail);
+        reply.body = json_error(
+            "model-admission-refused",
+            "TokenRouter refused " + std::to_string(attempt) + " attempt(s): status " +
+                std::to_string(upstream_status) + ": " + detail +
+                "; the free route admits warm requests and rejects cold ones while its engine is busy, so send "
+                "again shortly or use a metered key");
         return reply;
     }
-    std::string model, request_id;
     json_field(upstream_body, "model", model);
     json_field(upstream_body, "id", request_id);
     if (model.empty()) model = kModel;

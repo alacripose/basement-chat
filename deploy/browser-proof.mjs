@@ -302,7 +302,11 @@ const run = async () => {
 
   const report = { origin: ORIGIN, browser: info.Browser, pages: {} };
   report.viewport = await cdp.evaluate("({ w: innerWidth, h: innerHeight })");
-  for (const page of ["/", "/install"]) {
+  // `--live` asks one question only: what happens to a message typed on the served page. The asset and
+  // motion legs run against the working service and are skipped here, so a deliberately bad key cannot
+  // stall them.
+  const LIVE_ONLY = process.argv.includes("--live");
+  for (const page of LIVE_ONLY ? [] : ["/", "/install"]) {
     const url = ORIGIN + page;
     const pre = await measure(cdp, url, { blockBoot: true });
     await sleep(300);
@@ -382,6 +386,48 @@ const run = async () => {
         return motion(cdp, second, { click: page === "/" });
       }),
     };
+  }
+  // `--live` types a real message on the served page and lets it reach the real upstream: no interception,
+  // no canned answer. The reply, the refusal or the timeout is what the report carries.
+  if (process.argv.includes("--live")) {
+    try { await cdp.send("Fetch.disable"); } catch {}
+    // The service worker can answer a navigation with a stale document, and then app.js never hydrates and the
+    // page sits in "loading" with a dead Send button. The live leg reads the served page, not the cache.
+    try { await cdp.send("Network.setBypassServiceWorker", { bypass: true }); } catch {}
+    await cdp.send("Page.navigate", { url: ORIGIN + "/" });
+    let composer = null;
+    for (let wait = 0; wait < 20; wait += 1) {
+      await sleep(500);
+      composer = await cdp.evaluate("({ url: location.href, hasComposer: !!document.getElementById('text'), hydrated: !!document.getElementById('send') && !document.getElementById('send').disabled, head: document.body ? document.body.innerHTML.slice(0, 160) : 'no-body' })");
+      if (composer.hasComposer && composer.hydrated) break;
+    }
+    if (!composer || !composer.hasComposer) {
+      report.live = { composerMissing: true, ...(composer || {}) };
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    const before = await cdp.evaluate("document.querySelectorAll('.msg.assistant').length");
+    await cdp.evaluate("document.getElementById('text').focus()");
+    await cdp.send("Input.insertText", { text: "Reply with the single word held." });
+    await cdp.evaluate("document.getElementById('composer').requestSubmit()");
+    let busySeen = false;
+    let answer = null;
+    for (let wait = 0; wait < 90; wait += 1) {
+      await sleep(500);
+      const now = await cdp.evaluate(`(() => {
+        const busyLine = document.getElementById('busy');
+        const system = [...document.querySelectorAll('.msg.system')].map((n) => n.textContent.trim());
+        return { busy: busyLine ? !busyLine.hidden : false,
+                 assistant: document.querySelectorAll('.msg.assistant').length,
+                 system, last: (document.querySelector('.msg.assistant:last-of-type .body') || {}).textContent || null };
+      })()`);
+      if (now.busy) busySeen = true;
+      if (now.assistant > before || now.system.length) { answer = now; break; }
+    }
+    const liveShot = path.join(here, "..", "runlogs", "page-chat-live.png");
+    const capture = await cdp.send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(liveShot, Buffer.from(capture.data, "base64"));
+    report.live = { ...(answer || { timedOut: true }), busySeen, screenshot: liveShot };
   }
   console.log(JSON.stringify(report, null, 2));
 };

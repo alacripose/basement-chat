@@ -68,8 +68,8 @@ function bubble(role, text, at, model, picture) {
   return row;
 }
 
-function systemLine(text, code) {
-  const row = el('article', 'msg system surface');
+function systemLine(text, code, kind) {
+  const row = el('article', 'msg system surface' + (kind ? ' ' + kind : ''));
   row.dataset.contour = 'card';
   row.appendChild(el('div', 'body', text));
   if (code) row.appendChild(el('span', 'mono code', code));
@@ -163,9 +163,9 @@ async function sendText(text) {
     const data = await readJson(response);
     if (!response.ok) {
       if (data.error === 'model-key-absent') {
-        systemLine('The server has no model key yet.', data.error);
+        systemLine('The server has no model key yet.', data.error, 'refused');
       } else {
-        systemLine('No answer: ' + (data.detail || data.error || response.status), data.error);
+        systemLine('Refused: ' + (data.detail || data.error || response.status), data.error, 'refused');
       }
       return;
     }

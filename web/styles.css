@@ -148,6 +148,12 @@ body[data-key="present"] .state { color: var(--gold); }
   max-width: 100%;
 }
 .msg.system .code { display: block; margin-top: 6px; color: var(--danger); font-size: 11px; }
+/* A refusal is not a note: it keeps the page's own ink and takes the danger stroke so it is not silent. */
+.msg.system.refused {
+  --surface-stroke: var(--danger);
+  color: var(--ink);
+}
+.msg.system.refused .body { color: var(--danger); }
 .stamp {
   display: block;
   margin-top: 6px;
