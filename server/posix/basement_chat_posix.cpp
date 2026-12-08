@@ -41,6 +41,8 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -67,6 +69,33 @@ static SSL_CTX* g_tls = nullptr;
 // Every POST to the chat endpoint, counted at the door: one submit that produces two requests is visible here
 // whether or not the page shows it, and a refused request still counts because it was still a request.
 static std::atomic<long> g_chats{0};
+
+// The answer being produced right now, for the page to read while the turn is still open. It carries text
+// only: the store still keeps one final assistant row, so nothing here can become a second source of truth.
+static std::mutex g_live_mutex;
+static std::string g_live_text;
+static bool g_live_open = false;
+static unsigned long long g_live_seq = 0;
+
+static void live_begin() {
+    std::lock_guard<std::mutex> held(g_live_mutex);
+    g_live_text.clear();
+    g_live_open = true;
+    ++g_live_seq;
+}
+
+static void live_append(const std::string& delta) {
+    if (delta.empty()) return;
+    std::lock_guard<std::mutex> held(g_live_mutex);
+    if (g_live_text.size() < 200000) g_live_text += delta;
+    ++g_live_seq;
+}
+
+static void live_end() {
+    std::lock_guard<std::mutex> held(g_live_mutex);
+    g_live_open = false;
+    ++g_live_seq;
+}
 
 // ---------------------------------------------------------------- small utilities
 static bool read_file(const std::string& path, std::string& into) {
@@ -594,6 +623,173 @@ static bool deepseek_call(const std::string& key, const std::string& request_jso
     return true;
 }
 
+// The same call, read as it arrives. The upstream request is identical except for `stream:true`; the difference
+// is the read discipline: headers are parsed as soon as they land, chunked transfer is decoded incrementally,
+// and each complete `data:` line is handed to the caller before the next byte is read. Every byte still comes
+// over the same verified TLS socket to the same host, and the assembled result is handed back in the same shape
+// the non-streaming path produces, so the tool executor and its guards are untouched.
+static bool deepseek_stream_call(const std::string& key, const std::string& request_json,
+                                 std::string& body, int& status, std::string& error,
+                                 const std::function<void(const std::string&)>& on_event) {
+    SSL_CTX* context = SSL_CTX_new(TLS_client_method());
+    if (!context) { error = "tls-client-context"; return false; }
+    SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION);
+    SSL_CTX_set_default_verify_paths(context);
+    SSL_CTX_set_verify(context, SSL_VERIFY_PEER, nullptr);
+
+    int raw = socket(AF_INET, SOCK_STREAM, 0);
+    if (raw < 0) { SSL_CTX_free(context); error = "upstream-socket"; return false; }
+    struct addrinfo hints {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* found = nullptr;
+    std::string port_text = std::to_string(g_upstream_port);
+    if (getaddrinfo(kUpstreamHost, port_text.c_str(), &hints, &found) != 0 || !found) {
+        close(raw);
+        SSL_CTX_free(context);
+        error = "upstream-resolve";
+        return false;
+    }
+    bool connected = connect(raw, found->ai_addr, found->ai_addrlen) == 0;
+    freeaddrinfo(found);
+    if (!connected) { close(raw); SSL_CTX_free(context); error = "upstream-connect"; return false; }
+
+    struct timeval timeout {};
+    timeout.tv_sec = 240;
+    setsockopt(raw, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    timeout.tv_sec = 15;
+    setsockopt(raw, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+    SSL* tls = SSL_new(context);
+    SSL_set_tlsext_host_name(tls, kUpstreamHost);
+    SSL_set1_host(tls, kUpstreamHost);
+    SSL_set_fd(tls, raw);
+    if (SSL_connect(tls) != 1) {
+        SSL_free(tls);
+        close(raw);
+        SSL_CTX_free(context);
+        error = "upstream-tls";
+        return false;
+    }
+    std::string head = "POST " + std::string(kUpstreamPath) + " HTTP/1.1\r\nHost: " +
+                       std::string(kUpstreamHost) + "\r\nContent-Type: application/json\r\n" +
+                       "Accept: text/event-stream\r\n" +
+                       "Authorization: Bearer " + key + "\r\nContent-Length: " +
+                       std::to_string(request_json.size()) + "\r\nConnection: close\r\n\r\n";
+    std::string wire = head + request_json;
+    size_t sent = 0;
+    while (sent < wire.size()) {
+        int written = SSL_write(tls, wire.data() + sent, static_cast<int>(wire.size() - sent));
+        if (written <= 0) {
+            SSL_free(tls);
+            close(raw);
+            SSL_CTX_free(context);
+            error = "upstream-send";
+            return false;
+        }
+        sent += static_cast<size_t>(written);
+    }
+
+    std::string raw_bytes;   // headers and body as they arrive, for the status line
+    bool have_head = false, chunked = false;
+    std::string pending;     // undecoded body bytes
+    std::string decoded;     // decoded bytes not yet split into lines
+    size_t remaining = 0;    // bytes left in the current chunk
+    bool skip_crlf = false;
+
+    char buffer[16384];
+    for (;;) {
+        int read = SSL_read(tls, buffer, sizeof(buffer));
+        if (read <= 0) break;
+        raw_bytes.append(buffer, static_cast<size_t>(read));
+        if (!have_head) {
+            size_t header_end = raw_bytes.find("\r\n\r\n");
+            if (header_end == std::string::npos) {
+                if (raw_bytes.size() > 1024 * 1024) break;
+                continue;
+            }
+            status = atoi(raw_bytes.substr(raw_bytes.find(' ') + 1).c_str());
+            size_t at = raw_bytes.find("Transfer-Encoding: chunked");
+            chunked = at != std::string::npos && at < header_end;
+            have_head = true;
+            pending = raw_bytes.substr(header_end + 4);
+        } else {
+            pending.append(buffer, static_cast<size_t>(read));
+        }
+        if (status != 200) continue;
+        if (chunked) {
+            size_t at = 0;
+            for (;;) {
+                if (skip_crlf) {
+                    if (pending.size() < at + 2) break;
+                    at += 2;
+                    skip_crlf = false;
+                }
+                if (remaining == 0) {
+                    size_t line_end = pending.find("\r\n", at);
+                    if (line_end == std::string::npos) break;
+                    remaining = strtoul(pending.substr(at, line_end - at).c_str(), nullptr, 16);
+                    at = line_end + 2;
+                    if (remaining == 0) break;
+                }
+                size_t have = pending.size() - at;
+                if (have == 0) break;
+                size_t take = std::min(have, remaining);
+                decoded.append(pending, at, take);
+                at += take;
+                remaining -= take;
+                if (remaining == 0) skip_crlf = true;
+            }
+            pending.erase(0, at);
+        } else {
+            decoded.append(pending);
+            pending.clear();
+        }
+        for (;;) {
+            size_t newline = decoded.find('\n');
+            if (newline == std::string::npos) break;
+            std::string line = decoded.substr(0, newline);
+            decoded.erase(0, newline + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("data:", 0) != 0) continue;
+            std::string payload = line.substr(5);
+            while (!payload.empty() && payload[0] == ' ') payload.erase(0, 1);
+            if (payload.empty() || payload == "[DONE]") continue;
+            on_event(payload);
+        }
+    }
+    SSL_shutdown(tls);
+    SSL_free(tls);
+    close(raw);
+    SSL_CTX_free(context);
+
+    if (!have_head) { error = "upstream-response"; return false; }
+    if (status != 200) {
+        // A refusal is never streamed: it arrives as one JSON body, and the caller's admission retry reads it.
+        std::string answer = raw_bytes;
+        size_t header_end = answer.find("\r\n\r\n");
+        if (header_end == std::string::npos) { error = "upstream-response"; return false; }
+        size_t at = answer.find("Transfer-Encoding: chunked");
+        std::string payload = answer.substr(header_end + 4);
+        if (at != std::string::npos && at < header_end) {
+            std::string plain;
+            size_t cursor = 0;
+            while (cursor < payload.size()) {
+                size_t line_end = payload.find("\r\n", cursor);
+                if (line_end == std::string::npos) break;
+                unsigned long length = strtoul(payload.substr(cursor, line_end - cursor).c_str(), nullptr, 16);
+                if (length == 0 || line_end + 2 + length > payload.size()) break;
+                plain.append(payload, line_end + 2, length);
+                cursor = line_end + 2 + length + 2;
+            }
+            body = plain;
+        } else {
+            body = payload;
+        }
+    }
+    return true;
+}
+
 // The harness acts on the machine it runs on. These are the tool definitions sent upstream; the
 // server executes them as root on the Debian host, so the assistant can read, write and run anything
 // there — including this server's own source, its unit file and its binary — instead of telling the
@@ -921,10 +1117,77 @@ static std::string build_messages(const std::vector<std::string>& rows,
     return out;
 }
 
-static std::string wrap_body(const std::string& messages) {
+// What a streamed turn assembled into: the text as it was said, and any tool call fragments joined back
+// together by their delta index. The result is handed to the same parser the non-streaming path feeds, so
+// everything after this point — the tool executor, its records and the stored row — is one code path.
+struct StreamParts {
+    struct Call { std::string id, name, arguments; };
+    std::string text, model, id;
+    std::vector<Call> calls;
+};
+
+static bool stream_absorb(const std::string& event, StreamParts& into, std::string& delta) {
+    size_t at = 0;
+    Jv root;
+    if (!jparse(event, at, root)) return false;
+    if (const Jv* m = root.get("model"); m && m->t == 's' && !m->s.empty()) into.model = m->s;
+    if (const Jv* id = root.get("id"); id && id->t == 's' && !id->s.empty()) into.id = id->s;
+    const Jv* choices = root.get("choices");
+    if (!choices || choices->t != 'a' || choices->a.empty()) return false;
+    const Jv* part_delta = choices->a[0].get("delta");
+    if (!part_delta) return false;
+    if (const Jv* said = part_delta->get("content"); said && said->t == 's' && !said->s.empty()) {
+        into.text += said->s;
+        delta += said->s;
+    }
+    const Jv* calls = part_delta->get("tool_calls");
+    if (calls && calls->t == 'a') {
+        for (const Jv& call : calls->a) {
+            size_t which = 0;
+            if (const Jv* index = call.get("index"); index && index->t == 'n') {
+                which = static_cast<size_t>(strtoul(index->s.c_str(), nullptr, 10));
+            }
+            if (into.calls.size() <= which) into.calls.resize(which + 1);
+            StreamParts::Call& piece = into.calls[which];
+            if (const Jv* id = call.get("id"); id && id->t == 's' && !id->s.empty()) piece.id = id->s;
+            if (const Jv* fn = call.get("function"); fn) {
+                if (const Jv* name = fn->get("name"); name && name->t == 's') piece.name += name->s;
+                if (const Jv* args = fn->get("arguments"); args && args->t == 's') piece.arguments += args->s;
+            }
+        }
+    }
+    return true;
+}
+
+static std::string stream_body(const StreamParts& parts) {
+    std::string out = "{\"id\":\"" + json_escape(parts.id) + "\",\"model\":\"" +
+                      json_escape(parts.model) + "\",\"choices\":[{\"message\":{\"content\":";
+    out += parts.text.empty() ? "null" : ("\"" + json_escape(parts.text) + "\"");
+    bool any_call = false;
+    for (const StreamParts::Call& call : parts.calls) {
+        if (!call.name.empty()) { any_call = true; break; }
+    }
+    if (any_call) {
+        out += ",\"tool_calls\":[";
+        bool first = true;
+        for (const StreamParts::Call& call : parts.calls) {
+            if (call.name.empty()) continue;
+            if (!first) out += ",";
+            out += "{\"id\":\"" + json_escape(call.id) + "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                   json_escape(call.name) + "\",\"arguments\":\"" +
+                   json_escape(call.arguments.empty() ? std::string("{}") : call.arguments) + "\"}}";
+            first = false;
+        }
+        out += "]";
+    }
+    out += "}}]}";
+    return out;
+}
+
+static std::string wrap_body(const std::string& messages, bool stream) {
     return "{\"model\":\"" + std::string(kModel) +
-           "\",\"stream\":false,\"max_tokens\":1200,\"tools\":" + tools_json() +
-           ",\"messages\":[" + messages + "]}";
+           "\",\"stream\":" + (stream ? "true" : "false") + ",\"max_tokens\":1200,\"tools\":" +
+           tools_json() + ",\"messages\":[" + messages + "]}";
 }
 
 static Reply handle_api_chat(const Request& request) {
@@ -988,14 +1251,26 @@ static Reply handle_api_chat(const Request& request) {
     // Each round is one model turn. A round that asks for tools executes them and asks again with their
     // output; six rounds is the bound, so a loop cannot run forever inside one page request.
     for (rounds = 1; rounds <= 6 && !answered && !exhausted; ++rounds) {
-        std::string payload = wrap_body(messages);
+        std::string payload = wrap_body(messages, true);
         bool reached = false;
         for (attempt = 1; attempt <= kAttempts && !reached; ++attempt) {
             upstream_body.clear();
             upstream_status = 0;
             failure.clear();
             detail.clear();
-            if (!deepseek_call(key, payload, upstream_body, upstream_status, failure)) {
+            // The answer is read as it is produced, so the page can show it growing while this request is
+            // open. The event carries only the new text; the store still receives one final assistant row.
+            StreamParts streamed;
+            live_begin();
+            bool reached_stream = deepseek_stream_call(
+                key, payload, upstream_body, upstream_status, failure,
+                [&](const std::string& event) {
+                    std::string delta;
+                    if (stream_absorb(event, streamed, delta)) live_append(delta);
+                });
+            live_end();
+            if (reached_stream && upstream_status == 200) upstream_body = stream_body(streamed);
+            if (!reached_stream) {
                 if (attempt < kAttempts) { std::this_thread::sleep_for(std::chrono::seconds(2)); continue; }
                 reply.status = 502;
                 reply.body = json_error("model-unreachable",
@@ -1141,6 +1416,15 @@ static Reply route(const Request& request) {
             reply.extra = "Content-Disposition: attachment; filename=\"basement-chat.cer\"\r\n";
             reply.body = der;
         }
+        return reply;
+    }
+    // The text of the round that is running, sampled by the page while the turn is open. Read-only, no
+    // authority, and nothing is stored: the final assistant row is still the only record of an answer.
+    if (request.method == "GET" && request.path == "/api/live") {
+        std::lock_guard<std::mutex> held(g_live_mutex);
+        reply.no_store = true;
+        reply.body = "{\"open\":" + std::string(g_live_open ? "true" : "false") + ",\"seq\":" +
+                     std::to_string(g_live_seq) + ",\"text\":\"" + json_escape(g_live_text) + "\"}";
         return reply;
     }
     if (request.method == "GET" && request.path == "/api/history") {

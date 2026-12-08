@@ -90,6 +90,27 @@ function scroll() {
   window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
 }
 
+// The answer as it is being produced. It is a separate node because it is not yet a stored message: it is
+// replaced, not kept, the moment the turn ends and the store's own final row is re-read.
+let liveNode = null;
+
+function livePaint(text) {
+  if (!text) return;
+  if (!liveNode) {
+    liveNode = el('article', 'msg assistant surface live');
+    liveNode.dataset.contour = 'card';
+    liveNode.appendChild(el('div', 'body'));
+    log.appendChild(liveNode);
+  }
+  liveNode.querySelector('.body').textContent = text;
+  scroll();
+}
+
+function liveDrop() {
+  if (liveNode) liveNode.remove();
+  liveNode = null;
+}
+
 function setBusy(value) {
   busy = value;
   send.disabled = value;
@@ -144,6 +165,7 @@ async function history() {
   if (!response.ok) throw new Error('history ' + response.status);
   const data = await readJson(response);
   log.innerHTML = '';
+  liveNode = null;
   painted.clear();
   for (const message of data.messages || []) {
     bubble(message.role, message.content, message.at, message.model);
@@ -181,6 +203,13 @@ async function sendText(text) {
   setBusy(true);
   let delivered = false;
   const watching = setInterval(function () { tail().catch(function () {}); }, 2500);
+  // Faster than the act poll, because this is the sentence the person is waiting to read. It stops with the
+  // turn: a stale sample must never outlive the message it was a preview of.
+  const streaming = setInterval(function () {
+    fetch('/api/live', { cache: 'no-store' }).then(readJson).then(function (data) {
+      if (data && data.open && data.text) livePaint(data.text);
+    }).catch(function () {});
+  }, 400);
   try {
     const body = { text: clean };
     if (picture) body.image = picture;
@@ -206,6 +235,8 @@ async function sendText(text) {
     systemLine('The request failed: ' + error.message);
   } finally {
     clearInterval(watching);
+    clearInterval(streaming);
+    liveDrop();
     // Only a delivered turn is re-read: a refused send keeps the bubble the person just typed, because
     // the server stores nothing for it and a reload would erase the words they wrote.
     if (delivered) await history().catch(function () {});
