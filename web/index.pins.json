@@ -18,7 +18,7 @@
     "action": {
       "kind": "button",
       "id": "clear",
-      "class": "ghost",
+      "class": "ghost popit-button surface",
       "title": "Clear the conversation",
       "label": "Clear"
     }
