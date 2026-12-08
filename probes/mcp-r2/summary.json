@@ -1,0 +1,194 @@
+{
+  "schema": "basement-chat.devkit-session/1",
+  "at": "2026-12-08T21:01:50.394Z",
+  "surface": {
+    "host": "127.0.0.1",
+    "port": 8742,
+    "transport": "signed loopback NDJSON",
+    "declared_by": "orchestration-devkit/.mcp.json"
+  },
+  "tools_available": 19,
+  "calls": [
+    {
+      "index": 1,
+      "method": "selftest",
+      "held": 159,
+      "refusal": null,
+      "keys": [
+        "held",
+        "total",
+        "refused",
+        "rows",
+        "evidence_digest"
+      ]
+    },
+    {
+      "index": 2,
+      "method": "judge",
+      "held": false,
+      "refusal": "python-shell-refused",
+      "keys": [
+        "held",
+        "refusal",
+        "detail",
+        "evidence_digest"
+      ]
+    },
+    {
+      "index": 3,
+      "method": "judge",
+      "held": true,
+      "refusal": null,
+      "keys": [
+        "held",
+        "refusal",
+        "detail",
+        "evidence_digest"
+      ]
+    },
+    {
+      "index": 4,
+      "method": "pad",
+      "held": true,
+      "refusal": null,
+      "keys": [
+        "held",
+        "refusal",
+        "sequence",
+        "digest",
+        "bytes",
+        "pad_now"
+      ]
+    },
+    {
+      "index": 5,
+      "method": "pad",
+      "refusal": null,
+      "keys": [
+        "pad",
+        "operations",
+        "text",
+        "strokes",
+        "authors",
+        "digest"
+      ]
+    },
+    {
+      "index": 6,
+      "method": "pad",
+      "held": true,
+      "refusal": null,
+      "keys": [
+        "held",
+        "refusal",
+        "sequence",
+        "digest",
+        "bytes",
+        "pad_now"
+      ]
+    },
+    {
+      "index": 7,
+      "method": "pad",
+      "held": true,
+      "refusal": null,
+      "keys": [
+        "held",
+        "refusal",
+        "sequence",
+        "digest",
+        "bytes",
+        "pad_now"
+      ]
+    },
+    {
+      "index": 8,
+      "method": "pad",
+      "refusal": null,
+      "keys": [
+        "pad",
+        "operations",
+        "text",
+        "strokes",
+        "authors",
+        "digest"
+      ]
+    },
+    {
+      "index": 9,
+      "method": "say",
+      "held": true,
+      "refusal": null,
+      "keys": [
+        "held",
+        "refusal",
+        "digest",
+        "at_ms",
+        "bytes",
+        "detail"
+      ]
+    },
+    {
+      "index": 10,
+      "method": "transcript",
+      "refusal": null,
+      "keys": [
+        "transcript",
+        "total_lines",
+        "shown",
+        "messages",
+        "tampered",
+        "file_digest"
+      ]
+    },
+    {
+      "index": 11,
+      "method": "__jsonrpc__",
+      "held": false,
+      "refusal": "non-streamed-format",
+      "keys": [
+        "held",
+        "refusal",
+        "detail"
+      ]
+    }
+  ],
+  "selftest": {
+    "held": 159,
+    "total": 159,
+    "refused": 0
+  },
+  "judge": [
+    {
+      "refusal": "python-shell-refused",
+      "held": false
+    },
+    {
+      "refusal": null,
+      "held": true
+    }
+  ],
+  "pad": {
+    "writes": 2,
+    "first": "AP-FB-BC-002 r2 2026-12-08T21:01:50.394Z: durable turns, harness self-repairAP-FB-BC-002 r2 2026-12-08T21:00:06.744Z: durable turns, harness self-",
+    "last": "AP-FB-BC-002 r2 2026-12-08T21:01:50.394Z: durable turns, harness self-self-repairAP-FB-BC-002 r2 2026-12-08T21:00:06.744Z: durable turns, harness self-",
+    "digests": [
+      "blake3:3ac8c6fe58ccf64c604f7d486636d5156163ce3cc1d5dbc542f348c295263920",
+      "blake3:ef7c182386d7f1ba9b7503d07a7fc791010410041e2e9e22abbbdedd5c31aff8"
+    ]
+  },
+  "transcript_lines": 10,
+  "legacy_envelope": [
+    {
+      "index": 11,
+      "method": "__jsonrpc__",
+      "held": false,
+      "refusal": "non-streamed-format",
+      "keys": [
+        "held",
+        "refusal",
+        "detail"
+      ]
+    }
+  ]
+}

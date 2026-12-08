@@ -35,6 +35,7 @@ content hash is recorded. Reading a contract, acknowledging it or describing it 
 | AP-BC-001 | 1.0 | **no** | no | no | superseded by 2.0 | unknown until the text is recovered | the document itself |
 | Family civilian contract | as served | yes | yes (#3) | yes | active system message | none identified | none |
 | AP-ODK-001 | 1 | yes | yes (#4) | yes | active for devkit acts | none identified | none |
+| AP-FB-BC-002 | 2.0 (corrected scope) | **no** — delivered in a conversation turn | proposed, text not archived | summarised in `logs/records/2026-12-08-ap-fb-bc-002-r2-durable-turn-and-self-repair.md` (#5) | governing revision of the rev 1.0 instrument | none identified | the full text; execution particulars |
 
 ## Schedule 1 — governing document and architecture register
 
@@ -47,9 +48,10 @@ content hash is recorded. Reading a contract, acknowledging it or describing it 
 | Shared component catalogue | `F:/Documents/popit-shell/ui/` (bar, tray, toast, phone.css) — not yet enumerated with revisions | **unresolved** |
 | Canonical application factory | not found by this pass | **unresolved** |
 | Settings-controlled UI rules | not found by this pass | **unresolved** |
-| MCP interface specification | `orchestration-devkit/.mcp.json`: `contour, stack, selftest, audit, judge, say, transcript, pad, world`; NDJSON line protocol on `127.0.0.1:8742` | discovered |
+| MCP interface specification | `orchestration-devkit/.mcp.json` declares 10 tools; the running stream answers **19** and refuses `initialize`/`tools/list` on the stream (method is the tool name). NDJSON line protocol on `127.0.0.1:8742`, `{stream:true, client, method, params}`. Measured 2026-12-08 in `probes/mcp-r2/summary.json` | discovered, declaration narrower than the binary |
 | Audit specification | `web/contour.js` `auditSurfaces()` + `web/contour-audit.js`; refusals recorded at `POST /api/refuse`, read at `GET /api/refuse` | discovered |
-| Assignment persistence | **none exists** — the store holds messages, six memory planes and refusals only; there is no assignment table | discovered, and the gap is the whole of Art. 4–6 |
+| Assignment persistence | `assignments`, `assignment_steps` and `assignment_ops` in `data/chat.db`, worked by `assignment_worker_loop` and resumed at boot | **resolved** 2026-12-08 — the worker ticks, a failed step blocks honestly, and a restart resumes pending steps |
+| Turn persistence | `turns` in `data/chat.db`; `POST /api/chat` accepts a turn id, `GET /api/turn/<id>` follows it, `turn_resume_all` re-runs an interrupted turn at boot | **resolved** 2026-12-08 — 18/18 in `probes/2026-12-08-ap-fb-bc-002-r2-durable-turn.sh` |
 | GitHub recording precedent | `alacripose/secure-shell-restore` issue #12 (comments 7527204739, 7527368109, 7527515825, 7527687984, 7528016299) | discovered |
 
 Completion rule (§Schedule 1): a row is complete only when its identity is verified. Four rows are

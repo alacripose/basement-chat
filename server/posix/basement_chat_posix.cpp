@@ -71,6 +71,10 @@ static SSL_CTX* g_tls = nullptr;
 // Every POST to the chat endpoint, counted at the door: one submit that produces two requests is visible here
 // whether or not the page shows it, and a refused request still counts because it was still a request.
 static std::atomic<long> g_chats{0};
+// A deploy staged during a turn is installed by the harness itself, after that turn's answer is stored. It is
+// not a command a request may run: the service owns its lifecycle, the turn survives the restart, and the page
+// follows the turn row rather than the connection (AP-FB-BC-002 Art. 2, 4.5).
+static std::atomic<bool> g_redeploy{false};
 
 // The answer being produced right now, for the page to read while the turn is still open. It carries text
 // only: the store still keeps one final assistant row, so nothing here can become a second source of truth.
@@ -491,7 +495,7 @@ static void store_row(const char* role, const std::string& content, const std::s
 
 // Declared here because the document store is written before the shell runner and the column reader, and this
 // file keeps one implementation of each rather than a local copy to dodge the ordering.
-static std::string sh_run(const std::string& command, int& code);
+static std::string sh_run(const std::string& command, int& code, int seconds = 60);
 static std::string column_text(sqlite3_stmt* stmt, int index);
 
 // ------------------------------------------------------------ documents (AP-FB-BC-001 Art. 5)
@@ -947,7 +951,13 @@ static bool store_init() {
              " state TEXT NOT NULL, at TEXT);"
              "CREATE TABLE IF NOT EXISTS assignment_ops(id INTEGER PRIMARY KEY AUTOINCREMENT,"
              " assignment_id TEXT NOT NULL, seq INTEGER NOT NULL, tool TEXT NOT NULL, arguments TEXT NOT NULL,"
-             " record TEXT NOT NULL, output TEXT, outcome TEXT NOT NULL, at TEXT NOT NULL);");
+             " record TEXT NOT NULL, output TEXT, outcome TEXT NOT NULL, at TEXT NOT NULL);"
+             // AP-FB-BC-002 Art. 3.3/4.5: a turn is durable state, not an open connection. Its state, its words,
+             // its partial answer and its failure are its own row, so a dropped socket, a reload or a restart
+             // resumes the same turn instead of asking the owner to send the message again.
+             "CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY, state TEXT NOT NULL, text TEXT,"
+             " image TEXT, reply TEXT, error TEXT, code TEXT, model TEXT, partial TEXT,"
+             " attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);");
     }
     sqlite3_close(db);
     return held;
@@ -1520,7 +1530,7 @@ static bool jparse(const std::string& b, size_t& i, Jv& v) {
 // the escaped literal above; the pair goes in before the closing bracket and /health reads its names back
 // out of this same string, so a build cannot advertise a capability it does not send.
 static std::string tools_json() {
-    static const std::string extra = R"TOOLS(,{"type":"function","function":{"name":"list_dir","description":"List a directory on the Debian host. A directory is shown with a trailing slash.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"edit_file","description":"Replace one exact string in a text file on the Debian host, once. Use this to change code instead of rewriting the whole file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"}},"required":["path","find","replace"]}}})TOOLS";
+    static const std::string extra = R"TOOLS(,{"type":"function","function":{"name":"list_dir","description":"List a directory on the Debian host. A directory is shown with a trailing slash.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"edit_file","description":"Replace one exact string in a text file on the Debian host, once. Use this to change code instead of rewriting the whole file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"}},"required":["path","find","replace"]}}},{"type":"function","function":{"name":"deploy","description":"Build this harness from its own source, stage the binary and let the harness install it and restart itself after the current turn's answer is stored. Use this to repair the harness instead of restarting it by hand.","parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":[]}}})TOOLS";
     std::string base(kToolsJson);
     const size_t close = base.find_last_of(']');
     if (close == std::string::npos) return base;
@@ -1626,14 +1636,14 @@ static std::string lifecycle_path_refusal(const std::string& path) {
     return std::string();
 }
 
-static std::string sh_run(const std::string& command, int& code) {
+static std::string sh_run(const std::string& command, int& code, int seconds) {
     std::string quoted = "'";
     for (char c : command) {
         if (c == '\'') quoted += "'\\''";
         else quoted += c;
     }
     quoted += "'";
-    std::string full = "timeout 60 sh -lc " + quoted + " 2>&1";
+    std::string full = "timeout " + std::to_string(seconds) + " sh -lc " + quoted + " 2>&1";
     FILE* pipe = popen(full.c_str(), "r");
     if (!pipe) { code = -1; return "the shell could not be started"; }
     std::string out;
@@ -1642,6 +1652,44 @@ static std::string sh_run(const std::string& command, int& code) {
     int status = pclose(pipe);
     code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     return out;
+}
+
+// The harness's own repair path (AP-FB-BC-002 Art. 2 as corrected: it has to be able to fix its own harness).
+// A request may not restart, stop or replace this service by hand — that is what turned every deploy into a
+// dropped connection — so the harness performs the repair itself: `deploy` builds the source, stages the binary,
+// and the swap is installed *after* the current turn's answer is stored. Because a turn is a stored row, the page
+// follows the answer across the restart instead of losing it.
+static std::string harness_deploy(int& code) {
+    code = 0;
+    std::string build = sh_run("cd /srv/basement-chat && ./build.sh", code, 300);
+    if (code != 0 || !file_present("/srv/basement-chat/bb.new")) {
+        if (code == 0) code = 1;
+        return ("deploy refused: the build did not produce bb.new (exit " + std::to_string(code) + ")\n" + build)
+            .substr(0, 6000);
+    }
+    std::string staged =
+        sh_run("install -m755 /srv/basement-chat/bb.new /srv/basement-chat/basement-chat-posix.next", code, 30);
+    if (code != 0) {
+        return ("deploy refused: the built binary could not be staged (exit " + std::to_string(code) + ")\n" +
+                staged).substr(0, 6000);
+    }
+    g_redeploy.store(true);
+    return "built and staged /srv/basement-chat/basement-chat-posix.next; the harness installs it and restarts "
+           "itself once this turn's answer is stored, and this conversation continues across that restart.\n" +
+           build.substr(build.size() > 1200 ? build.size() - 1200 : 0);
+}
+
+// Called at the end of a turn, after the answer is committed. A transient unit performs the install and the
+// restart, so the restart does not depend on the process it is replacing surviving long enough to ask for it.
+static void turn_redeploy_if_staged(const std::string& turn_id) {
+    if (!g_redeploy.exchange(false)) return;
+    int code = 0;
+    std::string out = sh_run("systemd-run --collect --unit=basement-chat-swap /bin/sh -c "
+                             "\"install -m755 /srv/basement-chat/basement-chat-posix.next "
+                             "/srv/basement-chat/basement-chat-posix && systemctl restart popit-basement-chat\"",
+                             code, 20);
+    store_row("tool", "deploy swap exit " + std::to_string(code) + " :: turn " + turn_id + "\n" + out.substr(0, 400),
+              kModel, turn_id);
 }
 
 // Executes one call and returns the text the model receives. `record` is what the store keeps: the
@@ -1657,6 +1705,8 @@ static std::string tool_call(const std::string& name, const std::string& args_js
     std::string find_text, replace_text;
     if (const Jv* f = args.get("find"); f && f->t == 's') find_text = f->s;
     if (const Jv* r = args.get("replace"); r && r->t == 's') replace_text = r->s;
+    std::string reason;
+    if (const Jv* r = args.get("reason"); r && r->t == 's') reason = r->s;
     int code = 0;
     std::string out;
     // The boundary is checked before anything is executed, and the refusal is stored like any other outcome so
@@ -1714,6 +1764,10 @@ static std::string tool_call(const std::string& name, const std::string& args_js
         code = ok ? 0 : 1;
         out = ok ? "wrote " + std::to_string(content.size()) + " bytes to " + path : "cannot write " + path;
         record = "write_file exit " + std::to_string(code) + " :: " + path;
+    } else if (name == "deploy") {
+        out = harness_deploy(code);
+        record = "deploy exit " + std::to_string(code) + " :: " +
+                 (reason.empty() ? std::string("no reason given") : reason.substr(0, 200));
     } else {
         code = 2;
         out = "no such tool: " + name;
@@ -1728,9 +1782,14 @@ static std::string tool_call(const std::string& name, const std::string& args_js
 // The source stays readable — the work is in the repository — but the unit and the installed binary are the
 // owner's to deploy, and the runner refuses commands that would stop, replace or delete the harness.
 static const char* kSelfEditNote =
-    "The harness owns its own lifecycle: restarting, stopping, replacing or deleting this service is refused, "
-    "because a request is not the owner of the application hosting it. Its source is under "
-    "/srv/basement-chat/server/posix to read and to work on as project code; the owner deploys it.";
+    "The harness owns its own lifecycle. Restarting, stopping, replacing or deleting this service by hand is "
+    "refused, because a request is not the owner of the application hosting it. Its source is under "
+    "/srv/basement-chat/server and /srv/basement-chat/web and is yours to work on; to change it, edit the "
+    "source and call deploy. deploy builds it, stages the binary, and the harness installs it and restarts "
+    "itself once the current turn's answer is stored, so this conversation continues across that restart. "
+    "A turn is durable: if the connection drops mid-answer the turn keeps running, and if the harness "
+    "restarts an unfinished turn is re-run on boot, so the work continues without the owner sending "
+    "anything again.";
 
 static std::string build_messages(const std::vector<std::string>& rows,
                                   const std::string& text,
@@ -1845,6 +1904,210 @@ static std::string wrap_body(const std::string& messages, bool stream) {
            tools_json() + ",\"messages\":[" + messages + "]}";
 }
 
+// ---------------------------------------------------------------- durable turns (AP-FB-BC-002 Art. 3.3, 4.5)
+// A turn is the unit of work behind one message. It used to exist only as an open HTTP connection: the model
+// loop, its tool rounds and the answer all ran inside the request, so a connection that dropped after a minute
+// of silence lost the answer while this process was still working on it (measured 2026-12-08: the page said
+// "Load failed" while tool rows were still landing three minutes later). A turn is now a stored row with its own
+// state, its own thread and its own partial text; the request returns as soon as the turn is accepted, the page
+// follows the row, and a dropped socket, a reload or a restart resumes the same turn instead of asking the owner
+// to say it again.
+struct TurnRow {
+    std::string id, state, text, image, reply, error, code, model, partial;
+    int attempts = 0;
+    bool found = false;
+};
+
+static std::string turn_new_id() {
+    static std::atomic<unsigned long long> counter{0};
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    return "t-" + sha256_hex(std::to_string(now) + "|" + std::to_string(getpid()) + "|" +
+                              std::to_string(counter.fetch_add(1)))
+                       .substr(0, 24);
+}
+
+static bool turn_id_ok(const std::string& id) {
+    if (id.size() < 8 || id.size() > 64) return false;
+    for (char c : id) {
+        if (!(isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')) return false;
+    }
+    return true;
+}
+
+static bool turn_load(const std::string& id, TurnRow& out) {
+    sqlite3* db = db_open();
+    if (!db) return false;
+    sqlite3_stmt* q = nullptr;
+    bool found = false;
+    if (sqlite3_prepare_v2(db, "SELECT state, text, image, reply, error, code, model, partial, attempts"
+                               " FROM turns WHERE id = ?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            out.id = id;
+            out.state = column_text(q, 0);
+            out.text = column_text(q, 1);
+            out.image = column_text(q, 2);
+            out.reply = column_text(q, 3);
+            out.error = column_text(q, 4);
+            out.code = column_text(q, 5);
+            out.model = column_text(q, 6);
+            out.partial = column_text(q, 7);
+            out.attempts = sqlite3_column_int(q, 8);
+            out.found = true;
+            found = true;
+        }
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    return found;
+}
+
+static void turn_create(const std::string& id, const std::string& text, const std::string& image) {
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    const std::string at = utc_iso();
+    if (sqlite3_prepare_v2(db, "INSERT INTO turns(id, state, text, image, created_at, updated_at)"
+                               " VALUES(?, 'running', ?, ?, ?, ?)", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, text.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, image.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 5, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+}
+
+static void turn_write(const std::string& id, const std::string& state, const std::string& partial,
+                       const std::string& reply, const std::string& error, const std::string& code,
+                       const std::string& model, int attempts) {
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE turns SET state = ?, partial = ?, reply = ?, error = ?, code = ?,"
+                               " model = ?, attempts = ?, updated_at = ? WHERE id = ?", -1, &q, nullptr) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, state.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, partial.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, reply.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, error.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 5, code.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 6, model.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(q, 7, attempts);
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 8, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 9, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+}
+
+static void turn_partial(const std::string& id, const std::string& text) {
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE turns SET partial = ?, updated_at = ? WHERE id = ?", -1, &q, nullptr) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, text.c_str(), -1, SQLITE_TRANSIENT);
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 2, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+}
+
+static int turn_attempt(const std::string& id) {
+    TurnRow turn;
+    if (!turn_load(id, turn)) return 1;
+    return turn.attempts + 1;
+}
+
+static void turn_fail(const std::string& id, const std::string& code, const std::string& error) {
+    TurnRow turn;
+    const int attempts = turn_load(id, turn) ? turn.attempts : 1;
+    turn_write(id, "failed", "", "", error, code, turn.model, attempts);
+}
+
+static std::string turn_json(const TurnRow& turn) {
+    std::string body = "{\"turn\":\"" + json_escape(turn.id) + "\",\"state\":\"" + json_escape(turn.state) + "\"";
+    body += ",\"text\":\"" + json_escape(turn.partial) + "\"";
+    if (!turn.reply.empty()) body += ",\"reply\":\"" + json_escape(turn.reply) + "\"";
+    if (!turn.error.empty()) body += ",\"error\":\"" + json_escape(turn.error) + "\"";
+    if (!turn.code.empty()) body += ",\"code\":\"" + json_escape(turn.code) + "\"";
+    if (!turn.model.empty()) body += ",\"model\":\"" + json_escape(turn.model) + "\"";
+    body += ",\"attempts\":" + std::to_string(turn.attempts) + "}";
+    return body;
+}
+
+static std::string turn_latest_running_json() {
+    std::string id;
+    sqlite3* db = db_open();
+    if (db) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT id FROM turns WHERE state = 'running' ORDER BY created_at DESC LIMIT 1",
+                               -1, &q, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(q) == SQLITE_ROW) id = column_text(q, 0);
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+    }
+    TurnRow turn;
+    if (id.empty() || !turn_load(id, turn)) return "{\"state\":\"none\"}";
+    return turn_json(turn);
+}
+
+static std::string turn_runtime_json() {
+    std::string body = "{\"running\":0";
+    sqlite3* db = db_open();
+    if (db) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT state, COUNT(*) FROM turns GROUP BY state", -1, &q, nullptr) ==
+            SQLITE_OK) {
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                body += ",\"" + column_text(q, 0) + "\":" + std::to_string(sqlite3_column_int64(q, 1));
+            }
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+    }
+    return body + "}";
+}
+
+static void turn_body(const std::string& id);
+
+// A restart must not swallow work (Art. 4.5). Every turn still marked running when this process starts was
+// interrupted mid-answer, so it is re-run here: its words are stored, its acts are in the history as tool rows,
+// and the model continues from what it had already done instead of being asked about it again.
+static void turn_resume_all() {
+    std::vector<std::string> ids;
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT id, attempts FROM turns WHERE state = 'running' ORDER BY created_at", -1,
+                           &q, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const std::string id = column_text(q, 0);
+            const int attempts = sqlite3_column_int(q, 1);
+            if (attempts >= 3) {
+                turn_write(id, "failed", "", "",
+                           "the harness restarted three times while this turn was running, so it is not retried "
+                           "again; the words and the acts are still in the store",
+                           "turn-interrupted", "", attempts);
+            } else {
+                ids.push_back(id);
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    for (const std::string& id : ids) std::thread(turn_body, id).detach();
+}
+
 static Reply handle_api_chat(const Request& request) {
     Reply reply;
     g_chats.fetch_add(1);
@@ -1898,9 +2161,6 @@ static Reply handle_api_chat(const Request& request) {
                                     "; write the TokenRouter key there and send again");
         return reply;
     }
-    std::string upstream_body;
-    int upstream_status = 0;
-    std::string failure;
     if (!store_init()) {
         reply.status = 503;
         reply.body = json_error("store-unavailable",
@@ -1908,21 +2168,64 @@ static Reply handle_api_chat(const Request& request) {
                                     " cannot be opened; the history would not be kept, so the message is refused");
         return reply;
     }
-    // The words are stored before the model is asked, not after it answers. A request that dies with its
-    // connection, is refused by the provider, or is answered after the page has gone must not erase what the
-    // person typed (AP-FB-BC-002 Art. 4.3). The rows for the prompt are read first, so this turn's own user line
-    // is not also injected twice.
-    std::vector<std::string> rows_for_model = history_rows(24);
-    if (!repeats_pending_user_row(text)) store_row("user", text);
+    // A message may carry its own turn id, so a resend is the same turn instead of a second message. Without one
+    // the harness names it. Either way the words are stored once, before the model is asked.
+    std::string turn_id;
+    json_field(request.body, "turn", turn_id);
+    if (!turn_id_ok(turn_id)) turn_id = turn_new_id();
+    TurnRow held_turn;
+    if (turn_load(turn_id, held_turn)) {
+        if (held_turn.state == "failed") {
+            // A failed turn is retried under the same id: the words are not stored again, the work is resent.
+            turn_write(turn_id, "running", "", "", "", "", held_turn.model, 0);
+        } else {
+            reply.body = turn_json(held_turn);
+            return reply;
+        }
+    } else {
+        if (!repeats_pending_user_row(text)) store_row("user", text, std::string(), turn_id);
+        turn_create(turn_id, text, image);
+    }
+    // The request ends here; the turn does not. This is the difference between a dropped connection and a lost
+    // answer: the page follows /api/turn/<id>, which is a stored row, not this socket.
+    std::thread(turn_body, turn_id).detach();
+    reply.body = "{\"turn\":\"" + json_escape(turn_id) + "\",\"state\":\"running\",\"at\":\"" + utc_iso() + "\"}";
+    return reply;
+}
+
+// The model loop of one turn, on its own thread, with no socket attached to it.
+static void turn_body(const std::string& turn_id) {
+    TurnRow turn;
+    if (!turn_load(turn_id, turn) || turn.state != "running") return;
+    const std::string text = turn.text, image = turn.image;
+    const int attempts = turn_attempt(turn_id);
+    turn_write(turn_id, "running", turn.partial, "", "", "", turn.model, attempts);
+    std::string key = read_key();
+    if (key.empty()) {
+        turn_fail(turn_id, "model-key-absent",
+                  std::string("no key at ") + key_path() + "; write the TokenRouter key there and send again");
+        return;
+    }
+    // The turn's own user row is carried in `text`, not read back from the history, so it is injected once.
+    std::vector<std::string> rows_for_model;
+    for (const std::string& row : history_rows(24)) {
+        std::string request_id;
+        if (json_field(row, "request_id", request_id) && request_id == turn_id) continue;
+        rows_for_model.push_back(row);
+    }
     std::string messages = build_messages(rows_for_model, text, image);
+    std::string upstream_body;
+    int upstream_status = 0;
+    std::string failure;
     // The free TokenRouter route admits a request only while its cache-aware engine has room: a cold request
     // under load is refused with 429 "cache-only admission rejected ...", and the same model answers 200 a
     // moment later. Three attempts ride that out; the request stays open, so the page stays pending.
     const int kAttempts = 3;
-    std::string content, model, request_id, detail;
+    std::string content, model, request_id, detail, code;
     int attempt = 0;
     bool answered = false, exhausted = false;
     int rounds = 0;
+    auto last_partial = std::chrono::steady_clock::now();
     // Each round is one model turn. A round that asks for tools executes them and asks again with their
     // output; six rounds is the bound, so a loop cannot run forever inside one page request.
     for (rounds = 1; rounds <= 6 && !answered && !exhausted; ++rounds) {
@@ -1941,16 +2244,23 @@ static Reply handle_api_chat(const Request& request) {
                 key, payload, upstream_body, upstream_status, failure,
                 [&](const std::string& event) {
                     std::string delta;
-                    if (stream_absorb(event, streamed, delta)) live_append(delta);
+                    if (!stream_absorb(event, streamed, delta)) return;
+                    live_append(delta);
+                    // The page follows the turn row, not this connection: the text it shows growing is read from
+                    // the store, so a dropped socket changes nothing about what is being written.
+                    auto now = std::chrono::steady_clock::now();
+                    if (now - last_partial > std::chrono::milliseconds(500)) {
+                        last_partial = now;
+                        turn_partial(turn_id, streamed.text);
+                    }
                 });
             live_end();
             if (reached_stream && upstream_status == 200) upstream_body = stream_body(streamed);
             if (!reached_stream) {
                 if (attempt < kAttempts) { std::this_thread::sleep_for(std::chrono::seconds(2)); continue; }
-                reply.status = 502;
-                reply.body = json_error("model-unreachable",
-                                        failure + ", " + std::to_string(kAttempts) + " attempt(s)");
-                return reply;
+                turn_fail(turn_id, "model-unreachable",
+                          failure + ", " + std::to_string(kAttempts) + " attempt(s)");
+                return;
             }
             if (upstream_status == 200) { reached = true; break; }
             json_field(upstream_body, "message", detail);
@@ -1984,6 +2294,14 @@ static Reply handle_api_chat(const Request& request) {
         content.clear();
         if (said && said->t == 's') content = said->s;
         const Jv* calls = message->get("tool_calls");
+        // A 200 carrying neither text nor a tool call is an empty completion, not an answer. The provider does
+        // return one occasionally; the turn asks again rather than closing on nothing and drawing a blank bubble
+        // (measured 2026-12-08: two of four turns were closed with an empty reply).
+        if ((!calls || calls->t != 'a' || calls->a.empty()) && trim(content).empty()) {
+            code = "model-answer-empty";
+            detail = "the provider returned an empty answer";
+            continue;
+        }
         if (calls && calls->t == 'a' && !calls->a.empty()) {
             // The assistant's own tool-call message goes back upstream unchanged, or the next turn has no
             // record of what it asked for.
@@ -2023,14 +2341,18 @@ static Reply handle_api_chat(const Request& request) {
         answered = true;
     }
     if (!answered) {
-        reply.status = 502;
-        reply.body = json_error(
-            "model-admission-refused",
-            "TokenRouter refused " + std::to_string(attempt) + " attempt(s): status " +
-                std::to_string(upstream_status) + ": " + detail +
-                "; the free route admits warm requests and rejects cold ones while its engine is busy, so send "
-                "again shortly or use a metered key");
-        return reply;
+        if (code == "model-answer-empty") {
+            turn_fail(turn_id, code,
+                      "the provider returned six empty answers in a row, so nothing is stored as an answer and "
+                      "the turn reports that instead of drawing an empty reply");
+        } else {
+            turn_fail(turn_id, "model-admission-refused",
+                      "TokenRouter refused " + std::to_string(attempt) + " attempt(s): status " +
+                          std::to_string(upstream_status) + ": " + detail +
+                          "; the free route admits warm requests and rejects cold ones while its engine is busy, "
+                          "so send again shortly or use a metered key");
+        }
+        return;
     }
     // The model this row is labelled with is the one the token names, because that is what was requested and
     // what the key is entitled to. The provider answers with its own alias for the same route (the free suffix
@@ -2046,11 +2368,10 @@ static Reply handle_api_chat(const Request& request) {
                 plane_digest);
     // One model field, naming the model the token asks for. Two were written here by mistake, and a JSON object
     // with a repeated key is exactly the kind of thing a client parses differently.
-    reply.body = "{\"reply\":\"" + json_escape(content) + "\",\"at\":\"" + utc_iso() +
-                 "\",\"model\":\"" + json_escape(model) + "\"";
-    if (!request_id.empty()) reply.body += ",\"request_id\":\"" + json_escape(request_id) + "\"";
-    reply.body += "}";
-    return reply;
+    // The answer is committed to the turn row before anything else happens: a restart that arrived with the
+    // answer still only in this thread's memory would lose it, and the turn row is what the page follows.
+    turn_write(turn_id, "done", "", content, "", "", model, attempts);
+    turn_redeploy_if_staged(turn_id);
 }
 
 static Reply route(const Request& request) {
@@ -2064,7 +2385,7 @@ static Reply route(const Request& request) {
                      std::to_string(g_chats.load()) + ",\"agent\":\"" + agent_id() +
                      "\",\"contract_sha256\":\"" + g_contract_sha256 + "\",\"contract_bytes\":" +
                      std::to_string(g_contract_text.size()) + ",\"tools\":" + tool_names_json() +
-                     ",\"desktop_link\":\"" +
+                     ",\"turns\":" + turn_runtime_json() + ",\"desktop_link\":\"" +
                      ([&] {
                          std::string state;
                          if (!read_file("/run/popit-desktop-link", state)) return std::string("unknown");
@@ -2108,6 +2429,25 @@ static Reply route(const Request& request) {
         reply.no_store = true;
         reply.body = "{\"open\":" + std::string(g_live_open ? "true" : "false") + ",\"seq\":" +
                      std::to_string(g_live_seq) + ",\"text\":\"" + json_escape(g_live_text) + "\"}";
+        return reply;
+    }
+    // A turn is the durable unit behind one message: the page follows this row instead of holding one connection
+    // open for the whole model loop, so a dropped socket, a reload or a restart resumes the same answer.
+    if (request.method == "GET" && request.path.rfind("/api/turn/", 0) == 0) {
+        const std::string id = request.path.substr(std::string("/api/turn/").size());
+        TurnRow turn;
+        reply.no_store = true;
+        if (!turn_load(id, turn)) {
+            reply.status = 404;
+            reply.body = json_error("turn-absent", id + " is not a turn this harness holds");
+            return reply;
+        }
+        reply.body = turn_json(turn);
+        return reply;
+    }
+    if (request.method == "GET" && request.path == "/api/turn") {
+        reply.no_store = true;
+        reply.body = turn_latest_running_json();
         return reply;
     }
     if (request.method == "GET" && request.path == "/api/history") {
@@ -2574,6 +2914,9 @@ int main(int argc, char** argv) {
     // The work lane. It is a real thread that performs stored steps, so an assignment advances while the process
     // is alive with nobody sending a message, and a restart resumes whatever was still pending.
     if (store_held) std::thread(assignment_worker_loop).detach();
+    // Any turn still marked running belongs to a process that ended mid-answer. It is re-run here, before the
+    // listener opens, so a restart continues the work instead of waiting for the owner to send it again.
+    if (store_held) turn_resume_all();
 
     std::string bind_error;
     int listener = listen_on(host, port, bind_error);

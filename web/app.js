@@ -199,6 +199,85 @@ async function tail() {
   if (added) scroll();
 }
 
+// A turn is the server's durable unit behind one message. The page posts the words once, gets the turn id and
+// then follows that row, so the model loop, its tool rounds and the answer no longer live inside one fetch. A
+// phone that drops an idle connection (measured 2026-12-08: a turn ran for minutes while the page said "Load
+// failed"), a reload, or the harness restarting itself to install its own build no longer costs the answer.
+
+function turnId() {
+  const bytes = new Uint8Array(9);
+  crypto.getRandomValues(bytes);
+  return 't-' + Array.from(bytes).map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+}
+
+function sleep(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+async function turnRow(id) {
+  const response = await fetch('/api/turn/' + encodeURIComponent(id), { cache: 'no-store' });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error('turn ' + response.status);
+  return readJson(response);
+}
+
+async function submitTurn(body) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await readJson(response);
+      if (!response.ok) {
+        const refused = new Error(data.detail || data.error || ('chat ' + response.status));
+        refused.code = data.error;
+        throw refused;
+      }
+      return data;
+    } catch (error) {
+      lastError = error;
+      // A dropped response does not mean a dropped turn: the words may be stored and the model already working.
+      // Ask the server whether it holds the turn before anything is sent again.
+      const held = await turnRow(body.turn).catch(function () { return 'unknown'; });
+      if (held && held !== 'unknown') return held;
+      stateLine.textContent = 'reconnecting';
+      await sleep(1200 * attempt);
+    }
+  }
+  throw lastError;
+}
+
+// Following the row is the whole recovery mechanism: the poll may fail for as long as the harness is restarting,
+// and the same turn is picked up again when it answers. Nothing is asked of the person in between.
+async function followTurn(id) {
+  let misses = 0;
+  let acknowledged = false;
+  for (;;) {
+    try {
+      const row = await turnRow(id);
+      if (!row) return { state: 'absent' };
+      acknowledged = true;
+      misses = 0;
+      if (row.state === 'running') {
+        stateLine.textContent = 'working';
+        if (row.text) livePaint(row.text);
+        await sleep(700);
+        continue;
+      }
+      liveDrop();
+      return row;
+    } catch (error) {
+      misses += 1;
+      stateLine.textContent = 'reconnecting';
+      if (!acknowledged && misses >= 8) return { state: 'unreachable', error: error.message };
+      await sleep(Math.min(6000, 800 * misses));
+    }
+  }
+}
+
 async function sendText(text) {
   if (busy) return;
   const clean = text.trim();
@@ -212,56 +291,59 @@ async function sendText(text) {
   attachmentImg.removeAttribute('src');
   setBusy(true);
   let delivered = false;
+  const turn = turnId();
   const watching = setInterval(function () { tail().catch(function () {}); }, 2500);
-  // Faster than the act poll, because this is the sentence the person is waiting to read. It stops with the
-  // turn: a stale sample must never outlive the message it was a preview of.
-  const streaming = setInterval(function () {
-    fetch('/api/live', { cache: 'no-store' }).then(readJson).then(function (data) {
-      if (data && data.open && data.text) livePaint(data.text);
-    }).catch(function () {});
-  }, 400);
   try {
-    const body = { text: clean };
+    const body = { text: clean, turn: turn };
     if (picture) body.image = picture;
-    const response = await fetch('/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    const data = await readJson(response);
-    if (!response.ok) {
-      // One action, one line. The reason the server gave leads, so a refused send is never a bare code.
-      systemLine('Refused: ' + (data.detail || data.error || response.status), data.error, 'refused');
-      if (data.error === 'model-key-absent') stateLine.textContent = 'no model key';
-      return;
-    }
-    if (data.model) {
-      modelName = data.model;
-      stateLine.textContent = data.model;
-    } else if (stateLine.textContent === 'connection lost') {
+    const accepted = await submitTurn(body);
+    const row = accepted.state === 'running' ? await followTurn(turn) : accepted;
+    if (row.state === 'done') {
+      modelName = row.model || modelName;
       stateLine.textContent = modelName || 'ready';
+      bubble('assistant', row.reply, null, row.model);
+      delivered = true;
+      scroll();
+    } else if (row.state === 'failed') {
+      systemLine('Refused: ' + (row.error || row.code || 'the turn failed'), row.code, 'refused');
+      if (row.code === 'model-key-absent') stateLine.textContent = 'no model key';
+      else stateLine.textContent = modelName || 'ready';
+    } else {
+      // The server never held this turn, so nothing was stored: the words go back in the box.
+      if (!input.value.trim()) input.value = clean;
+      systemLine('The server did not receive that message (' + (row.error || 'turn absent') + '); send again.');
+      stateLine.textContent = 'connection lost';
     }
-    bubble('assistant', data.reply, data.at, data.model);
-    delivered = true;
-    scroll();
   } catch (error) {
-    // A turn that never got an answer is a contained request failure, not the end of the session: the server
-    // has already stored the words, and putting them back in the box makes the next send one key rather than a
-    // retyped message. The session, the conversation and any active assignment are untouched (AP-FB-BC-002
-    // Art. 4.3, 4.6).
     if (!input.value.trim()) input.value = clean;
     systemLine('The request did not get an answer: ' + error.message + '. Your words are kept — send again.');
     stateLine.textContent = 'connection lost';
   } finally {
     clearInterval(watching);
-    clearInterval(streaming);
     liveDrop();
-    // Only a delivered turn is re-read: a refused send keeps the bubble the person just typed, because
-    // the server stores nothing for it and a reload would erase the words they wrote.
     if (delivered) await history().catch(function () {});
     setBusy(false);
     input.focus();
   }
+}
+
+// A page that arrives while a turn is running (a reload, a second device, a harness that restarted mid-answer)
+// joins that turn instead of asking for the message again.
+async function resumeTurn() {
+  let row = null;
+  try { row = await fetch('/api/turn', { cache: 'no-store' }).then(readJson); } catch (error) { return; }
+  if (!row || row.state !== 'running' || !row.turn) return;
+  setBusy(true);
+  const answer = await followTurn(row.turn);
+  if (answer.state === 'done') {
+    modelName = answer.model || modelName;
+    stateLine.textContent = modelName || 'ready';
+    bubble('assistant', answer.reply, null, answer.model);
+    await history().catch(function () {});
+  } else if (answer.state === 'failed') {
+    systemLine('Refused: ' + (answer.error || answer.code || 'the turn failed'), answer.code, 'refused');
+  }
+  setBusy(false);
 }
 
 form.addEventListener('submit', function (event) {
@@ -340,6 +422,7 @@ async function boot() {
     stateLine.textContent = modelName || 'model unknown';
     // A missing key is a state of the header, not a sentence in the log: printing it here would put a second
     // refusal on the page for the first send, which is the same action it is reporting.
+    resumeTurn();
   } catch (error) {
     stateLine.textContent = 'offline: ' + error.message;
     systemLine('Could not reach the server: ' + error.message);
