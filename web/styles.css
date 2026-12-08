@@ -339,3 +339,46 @@ body[data-key="present"] .state { color: var(--gold); }
   word-break: break-word;
 }
 .msg.tool .stamp { display: none; }
+
+/* Code mode: the same contour surfaces as the composer, laid out as one panel so a person can read, change,
+   save and run on the machine without leaving the page. */
+.code {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 760px;
+  width: 100%;
+  margin: 12px auto 0;
+  padding: 0 16px;
+}
+.code[hidden] { display: none; }
+.code-row { display: flex; gap: 8px; align-items: center; }
+.code input {
+  flex: 1;
+  min-width: 0;
+  background: var(--panel, #14100b);
+  border: 1px solid var(--line, #2a2012);
+  color: var(--ink, #e6dbc2);
+  padding: 8px 10px;
+}
+.code textarea {
+  width: 100%;
+  min-height: 160px;
+  resize: vertical;
+  background: var(--panel, #14100b);
+  border: 1px solid var(--line, #2a2012);
+  color: var(--ink, #e6dbc2);
+  padding: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.code-out {
+  margin: 0;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--muted);
+  font-size: 11px;
+}
+.code-out:empty { display: none; }

@@ -1166,6 +1166,24 @@ static Reply route(const Request& request) {
         reply.body = "{\"cleared\":true}";
         return reply;
     }
+    // A person acting on the machine, not only the model. This is the same executor, the same record shape
+    // and the same digest as a model tool call: the page is not a second door with weaker checks, and every
+    // act it carries is stored as a tool row the activity list already knows how to paint.
+    if (request.method == "POST" && request.path == "/api/act") {
+        std::string tool, arguments;
+        if (!json_field(request.body, "tool", tool) || !json_field(request.body, "arguments", arguments)) {
+            reply.status = 400;
+            reply.body = json_error("act-incomplete",
+                                    "send {\"tool\":\"sh\",\"arguments\":\"{\\\"command\\\":\\\"hostname\\\"}\"}");
+            return reply;
+        }
+        std::string record;
+        std::string output = tool_call(tool, arguments.empty() ? "{}" : arguments, record);
+        store_row("tool", record + "\n" + output.substr(0, 2000), kModel, "page");
+        reply.body = "{\"tool\":\"" + json_escape(tool) + "\",\"record\":\"" + json_escape(record) +
+                     "\",\"output\":\"" + json_escape(output) + "\"}";
+        return reply;
+    }
     if (request.method == "POST" && request.path == "/api/chat") return handle_api_chat(request);
 
     if (request.method != "GET") {
