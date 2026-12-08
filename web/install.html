@@ -21,21 +21,13 @@
 
   <main class="steps">
     <noscript>
-      This page reads the certificate identity with JavaScript and cannot do that with scripts
-      turned off. The download still works: use the file at the path printed by the server.
+      This page reads the certificate identity with JavaScript and cannot do that with scripts turned off. The download still works: use the file at the path printed by the server.
     </noscript>
-
-    <p>
-      This machine signs its own certificate, so a device that has not installed it sees a warning.
-      That warning is the expected answer, not a fault. Install the file once, reload the chat, and
-      the warning is gone.
-    </p>
-
+    <p>This machine signs its own certificate, so a device that has not installed it sees a warning. That warning is the expected answer, not a fault. Install the file once, reload the chat, and the warning is gone.</p>
     <div class="act">
-      <a class="popit-button surface" data-contour="card" href="./basement-chat.cer" download="basement-chat.cer"><span>Download the certificate</span></a>
+      <a class="popit-button surface" data-contour="card" download="basement-chat.cer" href="./basement-chat.cer"><span>Download the certificate</span></a>
     </div>
-    <p class="fine">Same bytes, no other route: <code>/basement-chat.cer</code> over this TLS listener only.</p>
-
+    <p class="fine">Same bytes, no other route: /basement-chat.cer over this TLS listener only.</p>
     <article class="msg">
       <div class="body"><strong>Identity of the file you are installing</strong></div>
       <span id="sha256" class="ident">sha256</span>
@@ -43,43 +35,30 @@
       <span id="san" class="ident">names</span>
       <span id="file" class="ident">file path</span>
     </article>
-
     <h2>iPhone and iPad</h2>
     <ol>
-      <li>Open this page in <strong>Safari</strong>. Chrome on iOS cannot install a profile.</li>
-      <li>Tap <em>Download the certificate</em>, then <em>Allow</em> when Safari asks to download a profile.</li>
-      <li>Open <em>Settings</em>. <em>Profile Downloaded</em> is at the top. Tap it, tap <em>Install</em>, enter the passcode, tap <em>Install</em> twice, then <em>Done</em>.</li>
-      <li>Open <em>Settings &rsaquo; General &rsaquo; About &rsaquo; Certificate Trust Settings</em> and switch on <em>basement-chat</em>.</li>
-      <li>If <em>Profile Downloaded</em> is not there, open <em>Files &rsaquo; Downloads</em> and tap <code>basement-chat.cer</code>; that starts step 3.</li>
+      <li>Open this page in Safari. Chrome on iOS cannot install a profile.</li>
+      <li>Tap Download the certificate, then Allow when Safari asks to download a profile.</li>
+      <li>Open Settings. Profile Downloaded is at the top. Tap it, tap Install, enter the passcode, tap Install twice, then Done.</li>
+      <li>Open Settings > General > About > Certificate Trust Settings and switch on basement-chat.</li>
+      <li>If Profile Downloaded is not there, open Files > Downloads and tap basement-chat.cer; that starts step 3.</li>
     </ol>
-    <p class="fine">
-      If <em>Certificate Trust Settings</em> shows no entry, the device is on iOS 18.0 or 18.1, where
-      that screen loses manually installed roots; 18.2 and later show it again.
-    </p>
-
+    <p class="fine">If Certificate Trust Settings shows no entry, the device is on iOS 18.0 or 18.1, where that screen loses manually installed roots; 18.2 and later show it again.</p>
     <h2>Android</h2>
     <ol>
-      <li>Tap <em>Download the certificate</em> and keep the file.</li>
-      <li>Open <em>Settings &rsaquo; Security &rsaquo; Advanced &rsaquo; Encryption &amp; credentials &rsaquo; Install a certificate &rsaquo; CA certificate</em>. Samsung and some others put it under <em>Security &amp; privacy &rsaquo; More security settings &rsaquo; Encryption &amp; credentials</em>, and stock Android 14+ under <em>Security &amp; privacy &rsaquo; More security settings</em>.</li>
-      <li>Choose <em>Install anyway</em>, then pick <code>basement-chat.cer</code> from Downloads.</li>
+      <li>Tap Download the certificate and keep the file.</li>
+      <li>Open Settings > Security > Advanced > Encryption & credentials > Install a certificate > CA certificate. Samsung and some others put it under Security & privacy > More security settings > Encryption & credentials, and stock Android 14+ under Security & privacy > More security settings.</li>
+      <li>Choose Install anyway, then pick basement-chat.cer from Downloads.</li>
       <li>Chrome and the system browser now accept the chat. Firefox keeps its own store and asks separately.</li>
     </ol>
-
     <h2>Windows, on this machine</h2>
     <ol>
       <li>The server already added this certificate to your own root store at startup, so a browser here opens the chat with no warning.</li>
-      <li>To do it by hand elsewhere: double-click the file, <em>Install Certificate</em>, <em>Current User</em>, <em>Place all certificates in the following store</em>, <em>Trusted Root Certification Authorities</em>.</li>
+      <li>To do it by hand elsewhere: double-click the file, Install Certificate, Current User, Place all certificates in the following store, Trusted Root Certification Authorities.</li>
     </ol>
-
     <h2>What this server will not do</h2>
-    <p>
-      It does not install a profile on any device, and it cannot turn on full trust for you. That
-      switch is the one step only you can perform, on the device, in its own settings.
-    </p>
-    <p class="fine">
-      Compare the fingerprint above with the one the server prints when it starts. The page cannot
-      prove its own certificate; the installed certificate is the proof.
-    </p>
+    <p>It does not install a profile on any device, and it cannot turn on full trust for you. That switch is the one step only you can perform, on the device, in its own settings.</p>
+    <p class="fine">Compare the fingerprint above with the one the server prints when it starts. The page cannot prove its own certificate; the installed certificate is the proof.</p>
   </main>
 
   <script src="./install.js"></script>

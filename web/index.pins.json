@@ -1,0 +1,60 @@
+{
+  "schema": "basement-chat.page/1",
+  "title": "Basement Chat",
+  "theme": "#0c0e11",
+  "meta": [
+    { "name": "apple-mobile-web-app-capable", "content": "yes" },
+    { "name": "apple-mobile-web-app-status-bar-style", "content": "black-translucent" }
+  ],
+  "links": [
+    { "rel": "manifest", "href": "/manifest.webmanifest" },
+    { "rel": "icon", "href": "/icon.svg", "type": "image/svg+xml" },
+    { "rel": "apple-touch-icon", "href": "/icon.svg" }
+  ],
+  "styles": ["controls.css", "styles.css"],
+  "header": {
+    "title": "Basement Chat",
+    "state": "loading",
+    "action": {
+      "kind": "button",
+      "id": "clear",
+      "class": "ghost",
+      "title": "Clear the conversation",
+      "label": "Clear"
+    }
+  },
+  "blocks": [
+    { "type": "chat-log" },
+    { "type": "attachment" },
+    {
+      "type": "composer",
+      "placeholder": "Message",
+      "label": "Message",
+      "send": "Send"
+    },
+    {
+      "type": "footer",
+      "spans": [
+        { "id": "origin", "class": "mono", "title": "", "text": "origin unknown" },
+        {
+          "id": "print",
+          "class": "mono",
+          "title": "Certificate SHA-256, compare with the server banner",
+          "text": ""
+        }
+      ],
+      "links": [
+        {
+          "class": "mono",
+          "href": "/install",
+          "title": "Install this certificate on the device that shows the warning",
+          "label": "certificate"
+        }
+      ]
+    }
+  ],
+  "scripts": [
+    { "src": "app.js" },
+    { "src": "contour-boot.js", "module": true }
+  ]
+}
