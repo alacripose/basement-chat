@@ -16,8 +16,8 @@ if exist "%KIT%" (
   "%KIT%" page --pins web\index.pins.json --out web\index.html --check || exit /b 1
   rem The door's own verification, run here so the contour admission rule is enforced by the build rather than
   rem by whoever remembers: both refusals, the fixture renderer that produces each one, the ownership check and
-  rem every pinned page in the repo. A page admitted without the contour turns this red.
-  "%KIT%" selftest || exit /b 1
+  rem every pinned page in the repo. `verify` is the kit's combined entry point and a superset of `selftest`.
+  "%KIT%" verify || exit /b 1
   for %%F in (web\*.html) do (
     if /I not "%%~nxF"=="index.html" if /I not "%%~nxF"=="install.html" (
       echo REFUSED page-hand-authored: %%~nxF
