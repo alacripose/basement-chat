@@ -10,8 +10,8 @@
   <link rel="stylesheet" href="./install.css">
 </head>
 <body>
-  <header class="bar">
-    <div class="mark" aria-hidden="true"><span></span></div>
+  <header class="bar surface" data-contour="card">
+    <div class="mark surface" data-contour="card" aria-hidden="true"></div>
     <div class="title">
       <h1>Certificate</h1>
       <p id="state" class="state">reading the server identity</p>
@@ -28,7 +28,7 @@
       <a class="popit-button surface" data-contour="card" download="basement-chat.cer" href="./basement-chat.cer"><span>Download the certificate</span></a>
     </div>
     <p class="fine">Same bytes, no other route: /basement-chat.cer over this TLS listener only.</p>
-    <article class="msg">
+    <article class="msg surface" data-contour="card">
       <div class="body"><strong>Identity of the file you are installing</strong></div>
       <span id="sha256" class="ident">sha256</span>
       <span id="blake3" class="ident">blake3</span>
@@ -62,6 +62,7 @@
   </main>
 
   <script src="./install.js"></script>
+  <script src="./contour-audit.js"></script>
   <script type="module" src="./contour-boot.js"></script>
 </body>
 </html>

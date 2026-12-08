@@ -11,7 +11,7 @@
 //
 // Usage: node deploy/browser-proof.mjs https://192.168.0.15:8443
 import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -169,10 +169,12 @@ async function measure(cdp, url, { blockBoot }) {
   });
 
   await cdp.send("Page.navigate", { url });
-  await sleep(1200);
+  await sleep(1800);
   const info = await cdp.evaluate(INFO);
+  // The page's own contour audit: `held` means nothing on it paints without a contour.
+  const audit = await cdp.evaluate("document.body.dataset.contourAudit || 'not-run'");
   if (blockBoot) await cdp.send("Fetch.disable");
-  return { info, replies, failures: failures.filter((f) => !f.blocked), errors };
+  return { info, audit, replies, failures: failures.filter((f) => !f.blocked), errors };
 }
 
 // The window is sized at launch (--window-size=420,900) instead of emulated: a device-metrics override was
@@ -268,14 +270,26 @@ const run = async () => {
 
   // A chat send would otherwise reach the real provider and spend the owner's credits; a canned reply keeps the
   // measurement about the button rather than about the model.
+  const canned = (body) => (params) => cdp.send("Fetch.fulfillRequest", {
+    requestId: params.requestId,
+    responseCode: 200,
+    responseHeaders: [{ name: "content-type", value: "application/json" }],
+    body: Buffer.from(JSON.stringify(body)).toString("base64"),
+  }).catch(() => {});
   cdp.on("Fetch.requestPaused", (params) => {
+    if (params.request.url.includes("/api/history")) {
+      // Two bubbles and an inline code span, so the screenshot shows what a reader sees rather than an empty log.
+      canned({
+        messages: [
+          { role: "user", content: "Is the contour actually on the page, or still rectangles?", at: "2026-12-08T09:00:00Z" },
+          { role: "assistant", content: "Every painted surface is a nine-slice: the header, the field, the buttons and these bubbles. A painted element with no contour is refused by name, not styled.", at: "2026-12-08T09:00:02Z" },
+          { role: "user", content: "And `inline code`?", at: "2026-12-08T09:01:00Z" },
+        ],
+      })(params);
+      return;
+    }
     if (!params.request.url.includes("/api/chat")) return;
-    cdp.send("Fetch.fulfillRequest", {
-      requestId: params.requestId,
-      responseCode: 200,
-      responseHeaders: [{ name: "content-type", value: "application/json" }],
-      body: Buffer.from(JSON.stringify({ reply: "probe" })).toString("base64"),
-    }).catch(() => {});
+    canned({ reply: "probe" })(params);
   });
   const dialogs = [];
   cdp.on("Page.javascriptDialogOpening", async (params) => {
@@ -297,8 +311,23 @@ const run = async () => {
       const hit = post.replies.filter((reply) => reply.url.endsWith(name)).pop();
       return { asset: name, status: hit ? hit.status : "not-requested" };
     });
-    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*/api/chat*", requestStage: "Request" }] });
+    await cdp.send("Fetch.enable", {
+      patterns: [
+        { urlPattern: "*/api/chat*", requestStage: "Request" },
+        { urlPattern: "*/api/history*", requestStage: "Request" },
+      ],
+    });
     report.dialogs = dialogs;
+    // The page as the owner sees it, after the contour runtime has run and with the canned history in it: a
+    // rectangle in this picture is a rectangle on the served page.
+    await cdp.send("Page.navigate", { url });
+    await sleep(1600);
+    const seen = await cdp.evaluate("({ audit: document.body.dataset.contourAudit || 'not-run', bound: document.querySelectorAll('[data-contour-bound]').length })");
+    const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+    const shotPath = path.join(here, "..", "runlogs", page === "/" ? "page-chat.png" : "page-install.png");
+    writeFileSync(shotPath, Buffer.from(shot.data, "base64"));
+    report.seen = { ...(report.seen || {}), [page]: { ...seen, screenshot: shotPath } };
+
     const selector = page === "/" ? "#send" : "a[download]";
     const second = page === "/" ? "#clear" : "header a";
     const guard = async (fn) => {
@@ -314,6 +343,7 @@ const run = async () => {
       failedRequests: post.failures,
       preBoot: pre.info,
       postBoot: post.info,
+      audit: post.audit,
       motion: await guard(async () => {
         await metrics(cdp);
         await cdp.send("Page.navigate", { url });

@@ -18,9 +18,9 @@ main.steps { max-width: 720px; margin: 0 auto; padding: 18px 16px 96px; }
 main.steps h2 { font-size: 18px; margin: 26px 0 6px; color: var(--title); }
 main.steps ol { margin: 0 0 0 18px; padding: 0; }
 main.steps li { margin: 6px 0; }
-main.steps code { font-family: var(--mono, monospace); background: #0a0c0f; padding: 1px 4px; }
+main.steps code { font-family: var(--mono, monospace); color: var(--gold, #f0c454); padding: 1px 4px; }
 .act { display: flex; gap: 10px; flex-wrap: wrap; margin: 14px 0 6px; }
-.act .popit-button { display: inline-flex; align-items: center; border: 1px solid var(--line); }
+.act .popit-button { display: inline-flex; align-items: center; --surface-fill: transparent; --surface-stroke: rgba(240, 196, 84, 0.55); }
 .ident { display: block; font-family: var(--mono, monospace); font-size: 11px; color: #9aa4ae; margin-top: 6px; word-break: break-all; }
 .fine { font-size: 12px; color: #8b949e; }
 

@@ -603,35 +603,42 @@ static Reply route(const Request& request) {
         return reply;
     }
 
-    // The only readable files. There is no path join here, so there is no traversal to refuse.
-    struct Asset { const char* path; const char* file; const char* type; bool cache; };
-    static const Asset assets[] = {
-        {"/", "index.html", "text/html; charset=utf-8", false},
-        {"/index.html", "index.html", "text/html; charset=utf-8", false},
-        {"/app.js", "app.js", "text/javascript; charset=utf-8", true},
-        {"/styles.css", "styles.css", "text/css; charset=utf-8", true},
-        {"/sw.js", "sw.js", "text/javascript; charset=utf-8", false},
-        {"/manifest.webmanifest", "manifest.webmanifest", "application/manifest+json", true},
-        {"/icon.svg", "icon.svg", "image/svg+xml", true},
-        {"/install", "install.html", "text/html; charset=utf-8", false},
-        {"/install.html", "install.html", "text/html; charset=utf-8", false},
-        {"/install.js", "install.js", "text/javascript; charset=utf-8", true},
-        {"/controls.css", "controls.css", "text/css; charset=utf-8", true},
-        {"/contour.js", "contour.js", "text/javascript; charset=utf-8", true},
-        {"/contour.json", "contour.json", "application/json; charset=utf-8", true},
-        {"/contour-boot.js", "contour-boot.js", "text/javascript; charset=utf-8", true},
-        {"/install.css", "install.css", "text/css; charset=utf-8", true},
+    // A page asset is served from the web directory by its own name. The hand-written table this replaces
+    // named every file, so a page that added one — the contour audit was the first — answered 404 from a
+    // server that was otherwise running perfectly, which is a page that silently fails in use. The name is
+    // one flat segment of the page's own directory: no join, no "..", no backslash and no nested path, so a
+    // traversal cannot be spelled and a file that is not an asset kind is still refused.
+    struct Kind { const char* suffix; const char* type; bool cache; };
+    static const Kind kinds[] = {
+        {".html", "text/html; charset=utf-8", false},
+        {".js", "text/javascript; charset=utf-8", true},
+        {".css", "text/css; charset=utf-8", true},
+        {".json", "application/json; charset=utf-8", true},
+        {".webmanifest", "application/manifest+json", true},
+        {".svg", "image/svg+xml", true},
     };
-    for (const Asset& asset : assets) {
-        if (request.path != asset.path) continue;
-        if (!read_file(g_web + "/" + asset.file, reply.body)) {
-            reply.status = 500;
-            reply.body = json_error("asset-unreadable", std::string(asset.file) + " is not on disk");
+    std::string name = request.path == "/" ? "index.html"
+        : request.path == "/install" ? "install.html"
+        : request.path.substr(1);
+    const bool flat = !name.empty() && name.find('/') == std::string::npos
+        && name.find('\\') == std::string::npos && name.find("..") == std::string::npos;
+    const Kind* kind = nullptr;
+    for (const Kind& candidate : kinds) {
+        const std::string suffix(candidate.suffix);
+        if (flat && name.size() > suffix.size()
+            && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            kind = &candidate;
+        }
+    }
+    if (kind != nullptr) {
+        if (!read_file(g_web + "/" + name, reply.body)) {
+            reply.status = 404;
+            reply.body = json_error("route-absent", "no such path: " + request.path);
             return reply;
         }
-        reply.type = asset.type;
-        reply.no_store = !asset.cache;
-        if (asset.cache) reply.extra = "Cache-Control: no-cache\r\n";
+        reply.type = kind->type;
+        reply.no_store = !kind->cache || name == "sw.js";
+        if (kind->cache && !reply.no_store) reply.extra = "Cache-Control: no-cache\r\n";
         return reply;
     }
     reply.status = 404;

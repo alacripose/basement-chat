@@ -29,46 +29,8 @@
           "id": "send",
           "text": "Send",
           "contour": "card",
-          "bound": null,
-          "clipVar": "",
-          "inkX": "",
-          "frame": false,
-          "material": false,
-          "clipPath": "none",
-          "transform": "none",
-          "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgb(26, 20, 8)",
-          "transition": "color, border-color, background, transform"
-        },
-        "clear": {
-          "tag": "button",
-          "id": "clear",
-          "text": "Clear",
-          "contour": "card",
-          "bound": null,
-          "clipVar": "",
-          "inkX": "",
-          "frame": false,
-          "material": false,
-          "clipPath": "none",
-          "transform": "none",
-          "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgb(141, 147, 156)",
-          "transition": "color, border-color, background, transform"
-        },
-        "download": null,
-        "back": null,
-        "boundCount": 0,
-        "contourNodes": 2
-      },
-      "postBoot": {
-        "send": {
-          "tag": "button",
-          "id": "send",
-          "text": "Send",
-          "contour": "card",
           "bound": "true",
-          "clipVar": "path('M 8.0 44.5 C 14.0 45.5, 55.0 45.5, 61.0 ",
+          "clipVar": "path('M 8.0 44.5 C 14.0 45.5, 75.0 45.5, 81.0 ",
           "inkX": "10.0px",
           "frame": true,
           "material": true,
@@ -84,7 +46,7 @@
           "text": "Clear",
           "contour": "card",
           "bound": "true",
-          "clipVar": "path('M 7.0 28.0 C 12.0 28.5, 44.0 28.5, 49.0 ",
+          "clipVar": "path('M 7.0 28.0 C 12.0 28.5, 60.0 28.5, 65.0 ",
           "inkX": "8.0px",
           "frame": true,
           "material": true,
@@ -96,15 +58,54 @@
         },
         "download": null,
         "back": null,
-        "boundCount": 2,
-        "contourNodes": 2
+        "boundCount": 7,
+        "contourNodes": 9
       },
+      "postBoot": {
+        "send": {
+          "tag": "button",
+          "id": "send",
+          "text": "Send",
+          "contour": "card",
+          "bound": "true",
+          "clipVar": "path('M 8.0 44.5 C 14.0 45.5, 75.0 45.5, 81.0 ",
+          "inkX": "10.0px",
+          "frame": true,
+          "material": true,
+          "clipPath": "none",
+          "transform": "none",
+          "background": "rgba(0, 0, 0, 0)",
+          "borderColor": "rgb(26, 20, 8)",
+          "transition": "color, border-color, background, transform"
+        },
+        "clear": {
+          "tag": "button",
+          "id": "clear",
+          "text": "Clear",
+          "contour": "card",
+          "bound": "true",
+          "clipVar": "path('M 7.0 28.0 C 12.0 28.5, 60.0 28.5, 65.0 ",
+          "inkX": "8.0px",
+          "frame": true,
+          "material": true,
+          "clipPath": "none",
+          "transform": "none",
+          "background": "rgba(0, 0, 0, 0)",
+          "borderColor": "rgb(141, 147, 156)",
+          "transition": "color, border-color, background, transform"
+        },
+        "download": null,
+        "back": null,
+        "boundCount": 7,
+        "contourNodes": 9
+      },
+      "audit": "held",
       "motion": {
         "selector": "#send",
         "box": {
-          "x": 449.046875,
+          "x": 439.046875,
           "y": 685,
-          "w": 69.90625,
+          "w": 89.90625,
           "h": 46,
           "viewport": {
             "w": 500,
@@ -120,7 +121,7 @@
           "background": "rgba(0, 0, 0, 0)"
         },
         "duringHover": {
-          "transform": "matrix(1, 0, 0, 1, 0, -0.881696)",
+          "transform": "matrix(1, 0, 0, 1, 0, -0.981811)",
           "background": "rgba(0, 0, 0, 0)",
           "borderColor": "rgb(26, 20, 8)"
         },
@@ -143,21 +144,21 @@
           {
             "kind": "transitionrun",
             "property": "transform",
-            "at": 1055
+            "at": 1056
           },
           {
             "kind": "transitionend",
             "property": "transform",
-            "at": 1183
+            "at": 1179
           }
         ]
       },
       "secondControl": {
         "selector": "#clear",
         "box": {
-          "x": 455.6796875,
+          "x": 437.6796875,
           "y": 34.5,
-          "w": 56.640625,
+          "w": 72.640625,
           "h": 29,
           "viewport": {
             "w": 500,
@@ -173,7 +174,7 @@
           "background": "rgba(0, 0, 0, 0)"
         },
         "duringHover": {
-          "transform": "matrix(1, 0, 0, 1, 0, -0.880868)",
+          "transform": "matrix(1, 0, 0, 1, 0, -0.881666)",
           "background": "rgba(0, 0, 0, 0)",
           "borderColor": "rgb(141, 147, 156)"
         },
@@ -185,7 +186,7 @@
         "duringPress": {
           "transform": "matrix(1, 0, 0, 1, 0, -1)",
           "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgb(143, 149, 158)"
+          "borderColor": "rgb(230, 228, 223)"
         },
         "after": {
           "transform": "none",
@@ -196,87 +197,27 @@
           {
             "kind": "transitionrun",
             "property": "transform",
-            "at": 1144
+            "at": 1049
           },
           {
             "kind": "transitionend",
             "property": "transform",
-            "at": 1277
-          },
-          {
-            "kind": "transitionrun",
-            "property": "border-bottom-color",
-            "at": 1443
-          },
-          {
-            "kind": "transitionrun",
-            "property": "border-left-color",
-            "at": 1443
-          },
-          {
-            "kind": "transitionrun",
-            "property": "border-right-color",
-            "at": 1443
+            "at": 1183
           },
           {
             "kind": "transitionrun",
             "property": "color",
-            "at": 1443
-          },
-          {
-            "kind": "transitionrun",
-            "property": "border-top-color",
-            "at": 1443
-          },
-          {
-            "kind": "transitioncancel",
-            "property": "border-bottom-color",
-            "at": 1528
-          },
-          {
-            "kind": "transitioncancel",
-            "property": "border-left-color",
-            "at": 1528
-          },
-          {
-            "kind": "transitioncancel",
-            "property": "border-right-color",
-            "at": 1528
+            "at": 1344
           },
           {
             "kind": "transitioncancel",
             "property": "color",
-            "at": 1528
-          },
-          {
-            "kind": "transitioncancel",
-            "property": "border-top-color",
-            "at": 1528
-          },
-          {
-            "kind": "transitionrun",
-            "property": "border-bottom-color",
-            "at": 1528
-          },
-          {
-            "kind": "transitionrun",
-            "property": "border-left-color",
-            "at": 1528
-          },
-          {
-            "kind": "transitionrun",
-            "property": "border-right-color",
-            "at": 1528
+            "at": 1433
           },
           {
             "kind": "transitionrun",
             "property": "color",
-            "at": 1528
-          },
-          {
-            "kind": "transitionrun",
-            "property": "border-top-color",
-            "at": 1528
+            "at": 1433
           }
         ]
       }
@@ -310,53 +251,15 @@
           "id": null,
           "text": "Download the certificate",
           "contour": "card",
-          "bound": null,
-          "clipVar": "",
-          "inkX": "",
-          "frame": false,
-          "material": false,
-          "clipPath": "none",
-          "transform": "none",
-          "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgba(240, 196, 84, 0.28)",
-          "transition": "color, border-color, background, transform"
-        },
-        "back": {
-          "tag": "a",
-          "id": null,
-          "text": "Back to the chat",
-          "contour": "card",
-          "bound": null,
-          "clipVar": "",
-          "inkX": "",
-          "frame": false,
-          "material": false,
-          "clipPath": "none",
-          "transform": "none",
-          "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgb(231, 226, 214)",
-          "transition": "color, border-color, background, transform"
-        },
-        "boundCount": 0,
-        "contourNodes": 2
-      },
-      "postBoot": {
-        "send": null,
-        "clear": null,
-        "download": {
-          "tag": "a",
-          "id": null,
-          "text": "Download the certificate",
-          "contour": "card",
           "bound": "true",
-          "clipVar": "path('M 7.5 31.0 C 13.0 31.5, 167.0 31.5, 172.",
-          "inkX": "9.0px",
+          "clipVar": "path('M 7.0 29.0 C 12.0 29.5, 166.0 29.5, 171.",
+          "inkX": "8.0px",
           "frame": true,
           "material": true,
           "clipPath": "none",
           "transform": "none",
           "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgba(240, 196, 84, 0.28)",
+          "borderColor": "rgb(231, 226, 214)",
           "transition": "color, border-color, background, transform"
         },
         "back": {
@@ -375,16 +278,55 @@
           "borderColor": "rgb(231, 226, 214)",
           "transition": "color, border-color, background, transform"
         },
-        "boundCount": 2,
-        "contourNodes": 2
+        "boundCount": 5,
+        "contourNodes": 5
       },
+      "postBoot": {
+        "send": null,
+        "clear": null,
+        "download": {
+          "tag": "a",
+          "id": null,
+          "text": "Download the certificate",
+          "contour": "card",
+          "bound": "true",
+          "clipVar": "path('M 7.0 29.0 C 12.0 29.5, 166.0 29.5, 171.",
+          "inkX": "8.0px",
+          "frame": true,
+          "material": true,
+          "clipPath": "none",
+          "transform": "none",
+          "background": "rgba(0, 0, 0, 0)",
+          "borderColor": "rgb(231, 226, 214)",
+          "transition": "color, border-color, background, transform"
+        },
+        "back": {
+          "tag": "a",
+          "id": null,
+          "text": "Back to the chat",
+          "contour": "card",
+          "bound": "true",
+          "clipVar": "path('M 7.0 29.0 C 12.0 29.5, 107.0 29.5, 112.",
+          "inkX": "8.0px",
+          "frame": true,
+          "material": true,
+          "clipPath": "none",
+          "transform": "none",
+          "background": "rgba(0, 0, 0, 0)",
+          "borderColor": "rgb(231, 226, 214)",
+          "transition": "color, border-color, background, transform"
+        },
+        "boundCount": 5,
+        "contourNodes": 5
+      },
+      "audit": "held",
       "motion": {
         "selector": "a[download]",
         "box": {
-          "x": 106.2265625,
-          "y": 230,
-          "w": 180.453125,
-          "h": 32,
+          "x": 105.2265625,
+          "y": 228,
+          "w": 178.453125,
+          "h": 30,
           "viewport": {
             "w": 500,
             "h": 749,
@@ -399,42 +341,42 @@
           "background": "rgba(0, 0, 0, 0)"
         },
         "duringHover": {
-          "transform": "matrix(1, 0, 0, 1, 0, -1.00789)",
+          "transform": "matrix(1, 0, 0, 1, 0, -0.981565)",
           "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgba(240, 196, 84, 0.28)"
+          "borderColor": "rgb(231, 226, 214)"
         },
         "afterHover": {
           "transform": "matrix(1, 0, 0, 1, 0, -1)",
           "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgba(240, 196, 84, 0.28)"
+          "borderColor": "rgb(231, 226, 214)"
         },
         "duringPress": {
           "transform": "matrix(1, 0, 0, 1, 0, -1)",
           "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgba(240, 196, 84, 0.28)"
+          "borderColor": "rgb(231, 226, 214)"
         },
         "after": {
           "transform": "none",
           "background": "rgba(0, 0, 0, 0)",
-          "borderColor": "rgba(240, 196, 84, 0.28)"
+          "borderColor": "rgb(231, 226, 214)"
         },
         "events": [
           {
             "kind": "transitionrun",
             "property": "transform",
-            "at": 1043
+            "at": 1045
           },
           {
             "kind": "transitionend",
             "property": "transform",
-            "at": 1167
+            "at": 1178
           }
         ]
       },
       "secondControl": {
         "selector": "header a",
         "box": {
-          "x": 409.2734375,
+          "x": 399.2734375,
           "y": 34.5,
           "w": 119.453125,
           "h": 30,
@@ -452,7 +394,7 @@
           "background": "rgba(0, 0, 0, 0)"
         },
         "duringHover": {
-          "transform": "matrix(1, 0, 0, 1, 0, -0.881171)",
+          "transform": "matrix(1, 0, 0, 1, 0, -0.981519)",
           "background": "rgba(0, 0, 0, 0)",
           "borderColor": "rgb(231, 226, 214)"
         },
@@ -462,7 +404,7 @@
           "borderColor": "rgb(231, 226, 214)"
         },
         "duringPress": {
-          "transform": "matrix(1, 0, 0, 1, 0, -0.881171)",
+          "transform": "matrix(1, 0, 0, 1, 0, -0.981519)",
           "background": "rgba(0, 0, 0, 0)",
           "borderColor": "rgb(231, 226, 214)"
         },
@@ -475,12 +417,12 @@
           {
             "kind": "transitionrun",
             "property": "transform",
-            "at": 1053
+            "at": 1041
           },
           {
             "kind": "transitionend",
             "property": "transform",
-            "at": 1188
+            "at": 1163
           }
         ]
       }
@@ -495,5 +437,17 @@
       "type": "confirm",
       "message": "Clear the whole conversation?"
     }
-  ]
+  ],
+  "seen": {
+    "/": {
+      "audit": "held",
+      "bound": 10,
+      "screenshot": "F:\\Documents\\systems_orchestration_manager\\projects\\basement-chat\\runlogs\\page-chat.png"
+    },
+    "/install": {
+      "audit": "held",
+      "bound": 5,
+      "screenshot": "F:\\Documents\\systems_orchestration_manager\\projects\\basement-chat\\runlogs\\page-install.png"
+    }
+  }
 }

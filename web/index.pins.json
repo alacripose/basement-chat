@@ -55,6 +55,7 @@
   ],
   "scripts": [
     { "src": "app.js" },
+    { "src": "contour-audit.js" },
     { "src": "contour-boot.js", "module": true }
   ]
 }

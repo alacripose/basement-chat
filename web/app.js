@@ -40,12 +40,18 @@ function render(text) {
 }
 
 function bubble(role, text, at, model, picture) {
-  const row = el('article', 'msg ' + role);
+  // Every painted element is a contour surface: the runtime's audit refuses a rectangle by name, and a
+  // message a page adds after load is held to the same rule as the ones in the markup.
+  const row = el('article', 'msg ' + role + ' surface');
+  row.dataset.contour = 'card';
   if (picture) {
-    const img = el('img', 'shot');
+    const shot = el('div', 'shot surface');
+    shot.dataset.contour = 'card';
+    const img = el('img', null);
     img.src = picture;
     img.alt = 'Picture sent with this message';
-    row.appendChild(img);
+    shot.appendChild(img);
+    row.appendChild(shot);
   }
   const body = el('div', 'body');
   if (role === 'assistant') body.appendChild(render(text));
@@ -63,7 +69,8 @@ function bubble(role, text, at, model, picture) {
 }
 
 function systemLine(text, code) {
-  const row = el('article', 'msg system');
+  const row = el('article', 'msg system surface');
+  row.dataset.contour = 'card';
   row.appendChild(el('div', 'body', text));
   if (code) row.appendChild(el('span', 'mono code', code));
   log.appendChild(row);

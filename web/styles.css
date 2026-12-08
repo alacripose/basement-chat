@@ -33,6 +33,33 @@ body {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 
+/* Nothing on this page paints without the family contour. A surface is a nine-slice: its paint is the
+   material the runtime clips with --clip, its edge is the frame it strokes, and its text keeps the ink the
+   contour claims at the corners. The runtime's own audit refuses any other painted element by name
+   (surface-not-nine-slice), so a local background or border is not a style choice here. */
+[data-contour] { position: relative; isolation: isolate; }
+.contour-material {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  clip-path: var(--clip);
+  background: var(--surface-fill, transparent);
+}
+.contour-frame {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+.contour-frame path { fill: none; stroke: var(--surface-stroke, var(--hairline)); }
+/* The control sheet paints a rectangle behind every popit control. On a contour surface that rectangle is the
+   body the material sits on, so it is cleared here and the contour's own material and frame do the painting. */
+[data-contour].popit-button { background: none; border: 0; }
+
 .bar {
   position: sticky;
   top: 0;
@@ -40,25 +67,18 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 14px 16px 12px;
-  background: rgba(12, 14, 17, 0.92);
-  border-bottom: 1px solid var(--hairline);
+  padding: 14px calc(16px + var(--ink-x, 0px)) 12px;
+  --surface-fill: rgba(12, 14, 17, 0.92);
+  --surface-stroke: var(--hairline);
   backdrop-filter: blur(8px);
 }
 
 .mark {
   width: 26px;
   height: 26px;
-  border: 1px solid var(--gold);
-  display: grid;
-  place-items: center;
   flex: none;
-}
-.mark span {
-  width: 10px;
-  height: 10px;
-  background: var(--gold);
-  display: block;
+  --surface-fill: var(--gold);
+  --surface-stroke: var(--gold);
 }
 
 .title { flex: 1; min-width: 0; }
@@ -79,17 +99,17 @@ body {
 body[data-key="present"] .state { color: var(--gold); }
 
 .ghost {
-  background: transparent;
-  border: 1px solid var(--hairline);
   color: var(--muted);
   font-family: var(--mono);
   font-size: 11px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  padding: 8px 10px;
+  padding: 8px calc(10px + var(--ink-x, 0px));
+  --surface-fill: transparent;
+  --surface-stroke: var(--hairline);
   cursor: pointer;
 }
-.ghost:active { color: var(--ink); border-color: var(--muted); }
+.ghost:active { color: var(--ink); --surface-stroke: var(--muted); }
 
 .log {
   flex: 1;
@@ -104,9 +124,9 @@ body[data-key="present"] .state { color: var(--gold); }
 
 .msg {
   max-width: 90%;
-  border: 1px solid var(--hairline);
-  background: var(--panel);
-  padding: 11px 13px;
+  padding: 11px calc(13px + var(--ink-x, 0px));
+  --surface-fill: var(--panel);
+  --surface-stroke: var(--hairline);
 }
 .msg .body {
   white-space: pre-wrap;
@@ -116,13 +136,13 @@ body[data-key="present"] .state { color: var(--gold); }
 .msg.assistant { align-self: flex-start; }
 .msg.user {
   align-self: flex-end;
-  background: #1d1a10;
-  border-color: #3a3315;
+  --surface-fill: #1d1a10;
+  --surface-stroke: #3a3315;
 }
 .msg.system {
   align-self: center;
-  border: 1px dashed var(--hairline);
-  background: transparent;
+  --surface-fill: transparent;
+  --surface-stroke: var(--hairline);
   color: var(--muted);
   font-size: 13px;
   max-width: 100%;
@@ -140,9 +160,7 @@ body[data-key="present"] .state { color: var(--gold); }
 .msg code {
   font-family: var(--mono);
   font-size: 0.9em;
-  background: #0a0c0f;
-  border: 1px solid var(--hairline);
-  padding: 0 4px;
+  color: var(--gold);
 }
 
 .attachment[hidden] { display: none; }
@@ -156,34 +174,37 @@ body[data-key="present"] .state { color: var(--gold); }
   width: 100%;
   margin: 0 auto;
 }
-.attachment img {
-  width: 72px;
-  height: 72px;
-  object-fit: cover;
-  border: 1px solid var(--hairline);
-  display: block;
-}
 
-.msg .shot {
+.shot {
   display: block;
   max-width: 100%;
+  --surface-fill: transparent;
+  --surface-stroke: var(--hairline);
+}
+.shot img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.attachment .shot { width: 72px; height: 72px; flex: none; }
+
+.msg .shot {
   max-height: 320px;
   margin-bottom: 8px;
-  border: 1px solid var(--hairline);
 }
 
 .attach {
-  position: relative;
   flex: none;
   width: 46px;
   height: 46px;
   display: grid;
   place-items: center;
-  border: 1px solid var(--hairline);
-  background: var(--panel);
   color: var(--muted);
   font-size: 22px;
   line-height: 1;
+  --surface-fill: var(--panel);
+  --surface-stroke: var(--hairline);
   cursor: pointer;
 }
 .attach input {
@@ -195,27 +216,13 @@ body[data-key="present"] .state { color: var(--gold); }
   cursor: pointer;
 }
 
-/* The contour draws its frame and its wash inside the surface. Both are children the runtime appends, so
-   they must leave the flow: in flow the frame's own measured size feeds back through the ResizeObserver and
-   the surface grows without bound (the Send button measured 4353x2783 px at a 500 px viewport). */
-.popit-button[data-contour] { position: relative; }
-.contour-material {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  clip-path: var(--clip);
+.field {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  --surface-fill: var(--panel);
+  --surface-stroke: var(--hairline);
 }
-.contour-frame {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  overflow: visible;
-}
-.contour-frame path { fill: none; }
 
 .composer {
   position: sticky;
@@ -225,10 +232,11 @@ body[data-key="present"] .state { color: var(--gold); }
   align-items: flex-end;
   gap: 8px;
   padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
-  background: linear-gradient(to top, var(--ground) 70%, rgba(12, 14, 17, 0));
   max-width: 760px;
   width: 100%;
   margin: 0 auto;
+  --surface-fill: linear-gradient(to top, var(--ground) 70%, rgba(12, 14, 17, 0));
+  --surface-stroke: transparent;
 }
 
 .composer textarea {
@@ -236,34 +244,33 @@ body[data-key="present"] .state { color: var(--gold); }
   resize: none;
   min-height: 46px;
   max-height: 160px;
-  padding: 12px 13px;
-  background: var(--panel);
-  border: 1px solid var(--hairline);
+  padding: 12px calc(13px + var(--ink-x, 0px));
+  background: transparent;
+  border: 0;
   color: var(--ink);
   font-family: var(--sans);
   font-size: 16px;
   line-height: 1.4;
   outline: none;
 }
-.composer textarea:focus { border-color: #3a4150; }
 .composer textarea::placeholder { color: var(--muted); }
 
 .composer button {
   min-height: 46px;
-  padding: 0 18px;
-  background: var(--gold);
+  padding: 0 calc(18px + var(--ink-x, 0px));
   color: var(--gold-ink);
-  border: 1px solid var(--gold);
   font-family: var(--sans);
   font-weight: 600;
   font-size: 14px;
   letter-spacing: 0.04em;
+  --surface-fill: var(--gold);
+  --surface-stroke: var(--gold);
   cursor: pointer;
 }
 .composer button:disabled {
-  background: var(--panel-2);
   color: var(--muted);
-  border-color: var(--hairline);
+  --surface-fill: var(--panel-2);
+  --surface-stroke: var(--hairline);
   cursor: default;
 }
 
