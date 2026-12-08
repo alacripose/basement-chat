@@ -86,5 +86,8 @@ read back both times; `say` + `transcript` read 10 lines; the JSON-RPC envelope 
   `logs/authority/2026-12-08-devkit-has-no-file-or-debian-door.jsonl`; they are not described as kit-carried.
 - **The two earlier rev 1.0 acceptance gaps** (no induced provider outage, no independent verifier) remain as
   recorded in the rev 1.0 record.
+- **GitHub publication is refused.** The evidence comment for issue #12 answers **403** on
+  `GITHUB_CREATE_AN_ISSUE_COMMENT`; the issue is open and unlocked, so this is a token/permission refusal. The
+  evidence is in this record, the registry and `probes/mcp-r2/`, and the publication is recorded as outstanding.
 - AP-FB-BC-002 rev 1.0 and rev 2.0 full texts are still not archived under `agreements/`; the registry marks both as
   outstanding registration.

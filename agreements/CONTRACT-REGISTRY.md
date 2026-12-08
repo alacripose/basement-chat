@@ -62,4 +62,9 @@ Completion rule (§Schedule 1): a row is complete only when its identity is veri
 - Text written: `agreements/AP-BC-001-v2.0.md`, `agreements/AP-BC-001-schedule-4.md`.
 - Hashes computed in this project and recorded above.
 - Commit: the commit that carries this file (see `git log -- agreements/`).
-- GitHub: issue #12 comment recording the registration and the inventory state.
+- GitHub: issue #12 comments recording the registration and the inventory state.
+- **Registration failure, 2026-12-08:** the rev 2.0 evidence comment for AP-FB-BC-002 could not be posted to
+  `alacripose/secure-shell-restore#12` — the integration returned **403** on `GITHUB_CREATE_AN_ISSUE_COMMENT`
+  (the issue is open and unlocked, so this is a token/permission refusal, not a missing issue). The evidence is
+  preserved in this registry, in `logs/records/2026-12-08-ap-fb-bc-002-r2-durable-turn-and-self-repair.md` and in
+  `probes/mcp-r2/`, and the publication stays outstanding until write access to that repository is restored.
