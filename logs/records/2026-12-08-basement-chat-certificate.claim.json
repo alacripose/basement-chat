@@ -1,0 +1,25 @@
+{
+  "schema": "basement-chat.certificate/1",
+  "ticket": "T-BASEMENT-0001",
+  "subject": "the TLS certificate the basement chat serves on the LAN",
+  "origin": "https://192.168.0.2:8443",
+  "issuer": "openssl req -x509 -newkey rsa:2048 -nodes -days 825",
+  "subject_alt_name": "IP:192.168.0.2, IP:127.0.0.1, DNS:localhost, DNS:basement.local",
+  "files": {
+    "certificate_pem": "projects/basement-chat/data/basement-chat-cert.pem",
+    "certificate_der": "projects/basement-chat/data/basement-chat.der",
+    "private_key": "projects/basement-chat/data/basement-chat-key.pem"
+  },
+  "identity": {
+    "blake3_der": "blake3:12ff23b5ebd7bcbb83b053a5c44047fe0bb315e28e4423c21d44ceef35e9c982",
+    "blake3_pem": "blake3:44165e1b9fe96d8d54d3606168dec07228db25d00f06287d5c21cedbf1eda9de",
+    "sha256_der_hex": "2e267a547dc95945326dfd11908d8263fb0001ff1646f6d2f2a853156a9c75e5"
+  },
+  "install_routes": ["/install", "/basement-chat.cer", "/ca.cer", "/ca.pem"],
+  "trust": "the server adds this one certificate to the current user's root store at startup; a phone installs the same DER from /basement-chat.cer",
+  "measured": [
+    "the kit hash of the served DER equals blake3_der above",
+    "openssl x509 -inform DER prints the same SHA-256 as sha256_der_hex",
+    "two consecutive starts print the same sha256 and blake3, the second as reused"
+  ]
+}

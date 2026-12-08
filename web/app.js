@@ -125,6 +125,10 @@ function setBusy(value) {
   send.setAttribute('aria-busy', value ? 'true' : 'false');
   const line = document.getElementById('busy');
   if (line) line.hidden = !value;
+  // The waiting line takes height from the log (both are flex items in a fixed-height shell), so showing it
+  // pushes the last message down by its own height. Without this the newest line slides just out of view the
+  // moment a request starts, which is exactly when the person is watching it.
+  if (value) scroll();
 }
 
 async function readJson(response) {
@@ -332,70 +336,5 @@ async function boot() {
     navigator.serviceWorker.register('/sw.js').catch(function () {});
   }
 }
-
-// ---------------------------------------------------------------- code mode
-// The page acts on the machine through /api/act, which is the same executor the model uses. Every call is
-// stored as a tool row, so an act started here appears in the activity list beside the model's own acts.
-const codePanel = document.getElementById('code');
-const codePath = document.getElementById('code-path');
-const codeText = document.getElementById('code-text');
-const codeCommand = document.getElementById('code-command');
-const codeOut = document.getElementById('code-out');
-
-async function pageAct(tool, args) {
-  const response = await fetch('/api/act', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tool: tool, arguments: JSON.stringify(args) })
-  });
-  const data = await readJson(response);
-  if (!response.ok) throw new Error(data.detail || data.error || ('act ' + response.status));
-  return data;
-}
-
-async function actAndShow(tool, args, label) {
-  codeOut.textContent = label + ' ...';
-  try {
-    const data = await pageAct(tool, args);
-    codeOut.textContent = data.output || '(no output)';
-    await tail();
-  } catch (error) {
-    codeOut.textContent = label + ' refused: ' + error.message;
-  }
-}
-
-document.getElementById('code-toggle').addEventListener('click', function () {
-  codePanel.hidden = !codePanel.hidden;
-  if (!codePanel.hidden) codePath.focus();
-});
-
-document.getElementById('code-read').addEventListener('click', async function () {
-  const path = codePath.value.trim();
-  if (!path) { codeOut.textContent = 'name a file first'; return; }
-  try {
-    const data = await pageAct('read_file', { path: path });
-    codeText.value = data.output;
-    codeOut.textContent = 'read ' + path;
-    await tail();
-  } catch (error) {
-    codeOut.textContent = 'read refused: ' + error.message;
-  }
-});
-
-document.getElementById('code-save').addEventListener('click', function () {
-  const path = codePath.value.trim();
-  if (!path) { codeOut.textContent = 'name a file first'; return; }
-  actAndShow('write_file', { path: path, content: codeText.value }, 'save ' + path);
-});
-
-document.getElementById('code-run').addEventListener('click', function () {
-  const command = codeCommand.value.trim();
-  if (!command) { codeOut.textContent = 'name a command first'; return; }
-  actAndShow('sh', { command: command }, 'run');
-});
-
-codeCommand.addEventListener('keydown', function (event) {
-  if (event.key === 'Enter') { event.preventDefault(); document.getElementById('code-run').click(); }
-});
 
 boot();

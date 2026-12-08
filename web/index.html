@@ -20,7 +20,6 @@
       <h1>Basement Chat</h1>
       <p id="state" class="state">loading</p>
     </div>
-    <button id="code-toggle" class="ghost popit-button surface" data-contour="card" type="button" title="Read, edit and run on the machine">Code</button>
     <button id="clear" class="ghost popit-button surface" data-contour="card" type="button" title="Clear the conversation">Clear</button>
   </header>
 
@@ -29,19 +28,6 @@
     <div class="shot surface" data-contour="card"><img id="attachment-img" alt="The picture you attached"></div>
     <button id="attachment-drop" class="ghost popit-button surface" data-contour="card" type="button">Remove</button>
   </div>
-  <section id="code" class="code" hidden aria-label="Code mode">
-    <div class="code-row">
-      <input id="code-path" class="mono" type="text" placeholder="/srv/basement-chat/data/note.txt" aria-label="File path" autocomplete="off" spellcheck="false">
-      <button id="code-read" class="ghost popit-button surface" data-contour="card" type="button">Read</button>
-      <button id="code-save" class="ghost popit-button surface" data-contour="card" type="button">Save</button>
-    </div>
-    <textarea id="code-text" class="mono" rows="10" spellcheck="false" aria-label="File contents"></textarea>
-    <div class="code-row">
-      <input id="code-command" class="mono" type="text" placeholder="hostname" aria-label="Command" autocomplete="off" spellcheck="false">
-      <button id="code-run" class="ghost popit-button surface" data-contour="card" type="button">Run</button>
-    </div>
-    <pre id="code-out" class="code-out mono" aria-live="polite"></pre>
-  </section>
   <form id="composer" class="composer surface" data-contour="card" autocomplete="off">
     <label class="attach surface" data-contour="card" title="Attach a picture" aria-label="Attach a picture">
       <input id="file" type="file" accept="image/*">
@@ -53,7 +39,7 @@
     </div>
     <button id="send" class="popit-button surface" data-contour="card" type="submit" aria-label="Message">Send</button>
   </form>
-  <p id="busy" class="busy" role="status" aria-live="polite" hidden><span class="busy-square" data-contour="card" aria-hidden="true"></span>waiting for the model</p>
+  <p id="busy" class="busy" role="status" aria-live="polite" hidden><span class="busy-square" data-contour-exempt="true" aria-hidden="true"></span>waiting for the model</p>
   <footer class="foot">
     <span id="origin" class="mono" title="">origin unknown</span>
     <span id="print" class="mono" title="Certificate SHA-256, compare with the server banner"></span>

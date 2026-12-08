@@ -15,15 +15,6 @@
   "header": {
     "title": "Basement Chat",
     "state": "loading",
-    "actions": [
-      {
-        "kind": "button",
-        "id": "code-toggle",
-        "class": "ghost popit-button surface",
-        "title": "Read, edit and run on the machine",
-        "label": "Code"
-      }
-    ],
     "action": {
       "kind": "button",
       "id": "clear",
@@ -35,7 +26,6 @@
   "blocks": [
     { "type": "chat-log" },
     { "type": "attachment" },
-    { "type": "code-panel" },
     {
       "type": "composer",
       "placeholder": "Message",

@@ -1,0 +1,61 @@
+# Contract Registry — Basement Chat
+
+Authority: AP-BC-001 rev 2.0 §7.1–§7.8, Schedule 1 and Schedule 2.
+Holder: Basement Chat PWA, `projects/basement-chat`.
+Registry opened: 2026-12-08. Last entry: 2026-12-08.
+
+A contract is registered here only when its **full text** is preserved in this project and its
+content hash is recorded. Reading a contract, acknowledging it or describing it is not registration
+(§7.5).
+
+## Registered
+
+| # | Title | Ref | Revision | Location | Bytes | sha256 | Received | Registered | Status |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | Basement Chat Continuous Civilian Operation and Autonomous Work Agreement | AP-BC-001 | 2.0 consolidated | `agreements/AP-BC-001-v2.0.md` | 37 109 | `3affc52a93e23c29a302c33c6d17fa51a9546e8338a37612ca8f24fd7496ef6b` | 2026-12-08 | 2026-12-08 | **proposed** — draft for adoption and legal review, not executed |
+| 2 | AP-BC-001 Supplemental Schedule 4 — Family UI Contour, Native Code-Mode Integration, and Independent Audit Integrity | AP-BC-001 Sch. 4 | as issued | `agreements/AP-BC-001-schedule-4.md` | 16 387 | `ab3e8e95203d1db430e1ceb45b509cfe3ec7e6c36cdcdd48b021978f964135f4` | 2026-12-08 | 2026-12-08 | **superseded** by rev 2.0 Art. 9–10; retained as historical evidence per Sch. 2 |
+| 3 | Family civilian contract (served as this session's system message) | — | as served | `contract/civilian-contract.md` | 228 667 | `67d6b350bb5fc17429941520da9ac7a467df1416b28bf8b3b5083aea0bc9f475` | in service | 2026-12-08 | **active** — `/health` reports `contract_sha256 67d6b350…f475` |
+| 4 | AP-ODK-001 authority record (devkit acts and envelope) | AP-ODK-001 | 1 | `logs/authority/2026-12-08-ap-odk-001.jsonl` | 1 043 | see the dual-signature envelope in `probes/ap-odk-001-envelope.json` | 2026-12-08 | 2026-12-08 | **active** — dual-signed by two distinct keys |
+
+## Registration failures (outstanding work, §7.8)
+
+| Document | State | Reason | Outstanding operation |
+|---|---|---|---|
+| AP-BC-001 Draft 1.0 (parent agreement, first revision) | **full text not preserved** | it was delivered in a conversation turn and never written to this project; only its obligations are summarised in this registry's predecessor files | obtain the text again from the owner and archive it verbatim beside rev 2.0, then re-register. It must **not** be reconstructed from memory (§7.6) |
+| Schedule 1 rows marked `unresolved` below | partially discovered | the authoritative source was not found by the discovery performed in this pass | run the discovery, then fill the row with a verified identity |
+
+## Retrospective inventory (Schedule 2, as it stands on 2026-12-08)
+
+| Contract | Version | Full text available | Registered | Preserved in project record | In succession | Conflicts | Missing evidence |
+|---|---|---|---|---|---|---|---|
+| AP-BC-001 | 2.0 | yes | yes (#1) | yes | governing revision | none identified | execution particulars (Schedule 4 of rev 2.0) unfilled |
+| AP-BC-001 Schedule 4 | as issued | yes | yes (#2) | yes | superseded | none — Art. 9–10 carry its provisions | none |
+| AP-BC-001 | 1.0 | **no** | no | no | superseded by 2.0 | unknown until the text is recovered | the document itself |
+| Family civilian contract | as served | yes | yes (#3) | yes | active system message | none identified | none |
+| AP-ODK-001 | 1 | yes | yes (#4) | yes | active for devkit acts | none identified | none |
+
+## Schedule 1 — governing document and architecture register
+
+| Record | Discovered identity | State |
+|---|---|---|
+| Family doctrine | `contract/civilian-contract.md`, 228 667 B, `sha256 67d6b350…f475` | discovered |
+| Contract Registry | this file, `agreements/CONTRACT-REGISTRY.md` | discovered |
+| Basement Chat project | this repository; branch `fix/basement-chat-user-input`; no git remote (`git remote -v` returns 0 lines) | discovered, **publication blocked** |
+| Family UI contour | `F:/Documents/popit-shell/ui/contour.js`, `sha256 68cb4ba1…e1bf1`; the deployed copy in `web/contour.js` is byte-identical | discovered |
+| Shared component catalogue | `F:/Documents/popit-shell/ui/` (bar, tray, toast, phone.css) — not yet enumerated with revisions | **unresolved** |
+| Canonical application factory | not found by this pass | **unresolved** |
+| Settings-controlled UI rules | not found by this pass | **unresolved** |
+| MCP interface specification | `orchestration-devkit/.mcp.json`: `contour, stack, selftest, audit, judge, say, transcript, pad, world`; NDJSON line protocol on `127.0.0.1:8742` | discovered |
+| Audit specification | `web/contour.js` `auditSurfaces()` + `web/contour-audit.js`; refusals recorded at `POST /api/refuse`, read at `GET /api/refuse` | discovered |
+| Assignment persistence | **none exists** — the store holds messages, six memory planes and refusals only; there is no assignment table | discovered, and the gap is the whole of Art. 4–6 |
+| GitHub recording precedent | `alacripose/secure-shell-restore` issue #12 (comments 7527204739, 7527368109, 7527515825, 7527687984, 7528016299) | discovered |
+
+Completion rule (§Schedule 1): a row is complete only when its identity is verified. Four rows are
+`unresolved` and stay explicitly unresolved until discovery is performed.
+
+## Evidence of registration
+
+- Text written: `agreements/AP-BC-001-v2.0.md`, `agreements/AP-BC-001-schedule-4.md`.
+- Hashes computed in this project and recorded above.
+- Commit: the commit that carries this file (see `git log -- agreements/`).
+- GitHub: issue #12 comment recording the registration and the inventory state.

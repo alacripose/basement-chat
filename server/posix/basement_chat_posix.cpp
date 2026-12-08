@@ -438,6 +438,49 @@ static void import_legacy_log(sqlite3* db) {
     exec(db, "INSERT OR REPLACE INTO meta(key, value) VALUES('legacy_imported', datetime('now'))");
 }
 
+static void refuse_record(const std::string& code, const std::string& surface) {
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "INSERT INTO refusals(at, code, surface) VALUES(?,?,?)", -1, &stmt, nullptr) ==
+        SQLITE_OK) {
+        std::string at = utc_iso();
+        sqlite3_bind_text(stmt, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, code.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, surface.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+}
+
+static std::string refuse_rows(int limit) {
+    std::string body = "{\"refusals\":[";
+    bool first = true;
+    sqlite3* db = db_open();
+    if (db) {
+        std::string sql = "SELECT at, code, surface FROM refusals ORDER BY id DESC LIMIT " +
+                          std::to_string(limit);
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                const char* at = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+                const char* code = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+                const char* surface = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+                if (!first) body += ",";
+                first = false;
+                body += "{\"at\":\"" + json_escape(at ? at : "") + "\",\"code\":\"" +
+                        json_escape(code ? code : "") + "\",\"surface\":\"" +
+                        json_escape(surface ? surface : "") + "\"}";
+            }
+            sqlite3_finalize(stmt);
+        }
+        sqlite3_close(db);
+    }
+    body += "]}";
+    return body;
+}
+
 static bool store_init() {
     sqlite3* db = db_open();
     if (!db) {
@@ -462,7 +505,12 @@ static bool store_init() {
              "CREATE TABLE IF NOT EXISTS plane_semantic(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);"
              "CREATE TABLE IF NOT EXISTS plane_procedural(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);"
              "CREATE TABLE IF NOT EXISTS plane_social(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);"
-             "CREATE TABLE IF NOT EXISTS plane_autobiographical(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);");
+             "CREATE TABLE IF NOT EXISTS plane_autobiographical(key TEXT PRIMARY KEY, body TEXT, at TEXT, digest TEXT);"
+             // The page's contour audit refuses a painted surface by name. Until this table existed the browser
+             // POSTed into a route the door did not have, so every refusal answered 405 and was lost: the
+             // evidence path named in the family rule led nowhere. A refusal is now a stored row.
+             "CREATE TABLE IF NOT EXISTS refusals(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,"
+             " code TEXT NOT NULL, surface TEXT NOT NULL);");
     }
     sqlite3_close(db);
     return held;
@@ -1565,6 +1613,30 @@ static Reply route(const Request& request) {
         store_row("tool", record + "\n" + output.substr(0, 2000), kModel, "page");
         reply.body = "{\"tool\":\"" + json_escape(tool) + "\",\"record\":\"" + json_escape(record) +
                      "\",\"output\":\"" + json_escape(output) + "\"}";
+        return reply;
+    }
+    // The contour audit's evidence path: a refusal is recorded by name and can be read back, so "refused" is
+    // a findable fact rather than a console line the next reload erases.
+    if (request.path == "/api/refuse") {
+        if (request.method == "GET") {
+            reply.body = refuse_rows(50);
+            return reply;
+        }
+        if (request.method != "POST") {
+            reply.status = 405;
+            reply.body = json_error("refuse-method", "POST {\"code\":\"…\",\"surface\":\"…\"} or GET");
+            return reply;
+        }
+        std::string code, surface;
+        json_field(request.body, "code", code);
+        json_field(request.body, "surface", surface);
+        if (code.empty()) {
+            reply.status = 400;
+            reply.body = json_error("refuse-unnamed", "send {\"code\":\"surface-not-nine-slice\"}");
+            return reply;
+        }
+        refuse_record(code, surface);
+        reply.body = "{\"recorded\":true,\"code\":\"" + json_escape(code) + "\"}";
         return reply;
     }
     // R12: one read path and one write path per memory plane. An unknown plane is refused by name with the

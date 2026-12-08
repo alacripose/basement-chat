@@ -54,3 +54,28 @@ Nothing was exercised on a real iPhone or Android handset — this was Chromium 
 is why the layout was changed to the family's proven structure rather than tuned by eye. The specific
 iOS/Android behaviours (URL-bar collapse, `100dvh` resize, notch insets) are the reason for adopting that
 structure, not something this machine can prove.
+
+## The waiting spinner, and why it was broken
+
+Owner, verbatim: *"you also broke the fucking spinning loader which is supposed to be the one exception to the
+contour if it can’t be done right."* He is right, and the cause is the contour audit itself.
+
+Measured: the mark computed `border: 0px` with `background: none; clip-path: none` written **inline**, while
+`animation: busy-turn … running` and `border-radius: 50%` came from the stylesheet untouched. Inline styles are
+the only thing that beats the sheet, and `contour.js` writes exactly those three inline, in `refuse()`:
+`auditSurfaces()` walks `querySelectorAll("*")` and treats any element with a non-zero border as an
+un-contoured painted surface, so the ring was refused as `surface-not-nine-slice` and stripped to a still
+block. That is why it read as a solid gold square in the screenshot.
+
+Fixed as a **named exception in the runtime**, not an `!important`:
+
+- `page.rs` emits the waiting mark with `data-contour-exempt="true"` and without `data-contour`.
+- `contour.js` `auditSurfaces()` skips `element.closest("[data-contour-exempt]")` before the paint test, so
+the exemption is claimed explicitly in markup and cannot be acquired by an ordinary rectangle by accident.
+- `styles.css` draws a real ring — 12 px, 2 px stroke at 22 % gold with a solid gold top arc, `border-radius:
+  50%` — a round shape whose rotation is visible, instead of a square outline that looks identical at 90°.
+
+After: `border: 2px rgb(240, 196, 84)`, `border-radius: 50%`, `busy-turn:running`, `inlineStyle: null`,
+`data-contour-exempt="true"`, `body[data-contour-audit] = held`, no refusal recorded. Kit rebuilt, page
+re-rendered (`blake3:6d14a866…`, 3776 B), `selftest 159/159 held`, deployed with the served digests matching
+(`index.html cd631d92…`, `contour.js 5ebbc0d2…`, `styles.css 7da6f35c…`).

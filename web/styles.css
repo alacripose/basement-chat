@@ -332,11 +332,17 @@ button, .attach, input, textarea { touch-action: manipulation; }
   font-size: 13px;
 }
 .busy[hidden] { display: none; }
+/* The one exception to the contour, by design: the contour material fills the element it is attached to, so a
+   contoured mark paints as a solid block and stops reading as movement. This is a ring with one open arc, a
+   round shape that visibly turns, and it carries no data-contour at all. */
 .busy-square {
-  width: 10px;
-  height: 10px;
-  border: 2px solid var(--gold);
-  border-right-color: transparent;
+  width: 12px;
+  height: 12px;
+  flex: none;
+  border: 2px solid rgba(240, 196, 84, 0.22);
+  border-top-color: var(--gold);
+  border-radius: 50%;
+  background: none;
   animation: busy-turn 900ms linear infinite;
 }
 @keyframes busy-turn { to { transform: rotate(360deg); } }
@@ -380,6 +386,22 @@ button, .attach, input, textarea { touch-action: manipulation; }
 }
 .code[hidden] { display: none; }
 .code-row { display: flex; gap: 8px; align-items: center; }
+/* Every painted thing on this page carries the contour. A field is a contoured surface with the control as its
+   ink — the same shape the composer uses — so there is no contour-less control anywhere in the app. */
+.code .field { flex: 1; min-width: 0; display: block; --surface-fill: var(--panel); --surface-stroke: var(--hairline); }
+.code input,
+.code textarea {
+  display: block;
+  width: 100%;
+  background: none;
+  border: 0;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 8px 10px;
+  outline: none;
+}
+.code textarea { resize: vertical; min-height: 150px; white-space: pre-wrap; }
 .code input {
   flex: 1;
   min-width: 0;

@@ -1,0 +1,12 @@
+{
+  "claim": "{\n  \"schema\": \"basement-chat.certificate/1\",\n  \"ticket\": \"T-BASEMENT-0001\",\n  \"subject\": \"the TLS certificate the basement chat serves on the LAN\",\n  \"origin\": \"https://192.168.0.2:8443\",\n  \"issuer\": \"openssl req -x509 -newkey rsa:2048 -nodes -days 825\",\n  \"subject_alt_name\": \"IP:192.168.0.2, IP:127.0.0.1, DNS:localhost, DNS:basement.local\",\n  \"files\": {\n    \"certificate_pem\": \"projects/basement-chat/data/basement-chat-cert.pem\",\n    \"certificate_der\": \"projects/basement-chat/data/basement-chat.der\",\n    \"private_key\": \"projects/basement-chat/data/basement-chat-key.pem\"\n  },\n  \"identity\": {\n    \"blake3_der\": \"blake3:12ff23b5ebd7bcbb83b053a5c44047fe0bb315e28e4423c21d44ceef35e9c982\",\n    \"blake3_pem\": \"blake3:44165e1b9fe96d8d54d3606168dec07228db25d00f06287d5c21cedbf1eda9de\",\n    \"sha256_der_hex\": \"2e267a547dc95945326dfd11908d8263fb0001ff1646f6d2f2a853156a9c75e5\"\n  },\n  \"install_routes\": [\"/install\", \"/basement-chat.cer\", \"/ca.cer\", \"/ca.pem\"],\n  \"trust\": \"the server adds this one certificate to the current user's root store at startup; a phone installs the same DER from /basement-chat.cer\",\n  \"measured\": [\n    \"the kit hash of the served DER equals blake3_der above\",\n    \"openssl x509 -inform DER prints the same SHA-256 as sha256_der_hex\",\n    \"two consecutive starts print the same sha256 and blake3, the second as reused\"\n  ]\n}\n",
+  "digest": "a56627258a2b07029608d3aac7c75fcb523bc83d8295a91b11d36d9eb7556c87",
+  "signers": [
+    "948e63587cc1458655d463ad81afd01bd4cdb36b82fd949935bd0bedeb41f0e6",
+    "accc01dd6f2a8abb4ae98b73609311aa7e39527c8c37866d75130944bfbdb591"
+  ],
+  "signatures": [
+    "7b64216ff81610fd897162abd22667654343ca44885b0a7b94172abc34e23b8cdfcb08624639c79586a34d4141094232083e9aa6828b4efd4bd6d4563d25d908",
+    "825e374e904dd7d88d2d03b926d8ca2aa4c975805293d799576010fcb41ec9e257f63d226a997c05a58f1303f0331ab59e974bda580ca575b69ca26a1755a00b"
+  ]
+}
