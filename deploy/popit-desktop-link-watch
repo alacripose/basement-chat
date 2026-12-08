@@ -1,0 +1,25 @@
+#!/bin/sh
+# Debian side of the desktop link. It cannot open the tunnel — the desktop holds the initiator — so what
+# it can do is keep the state measured and named: every ten seconds it reads whether the reverse tunnel
+# is bound on loopback 2222 and writes a line only when that state changes. The unit that runs this is
+# Restart=always, so the watcher itself cannot quietly die.
+#
+# The link is reported by the harness in /health as desktop_link, read from the same measurement.
+set -u
+STATE_FILE=/run/popit-desktop-link
+PORT=2222
+
+previous=""
+while :; do
+    if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+        state="up"
+    else
+        state="down"
+    fi
+    if [ "$state" != "$previous" ]; then
+        logger -t popit-desktop-link "desktop link $state (loopback $PORT)"
+        printf '%s\n' "$state" >"$STATE_FILE" 2>/dev/null || true
+        previous="$state"
+    fi
+    sleep 10
+done

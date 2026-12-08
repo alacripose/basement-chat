@@ -1,0 +1,14 @@
+[Unit]
+Description=Desktop link watch (loopback reverse tunnel from the owner's Windows machine)
+After=network-online.target ssh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/popit-desktop-link-watch
+Restart=always
+RestartSec=2
+# The watcher writes /run/popit-desktop-link, which /health reads.
+
+[Install]
+WantedBy=multi-user.target

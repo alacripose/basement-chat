@@ -1020,7 +1020,14 @@ static Reply route(const Request& request) {
                      (read_key().empty() ? "false" : "true") + ",\"chats\":" +
                      std::to_string(g_chats.load()) + ",\"agent\":\"" + agent_id() +
                      "\",\"contract_sha256\":\"" + g_contract_sha256 + "\",\"contract_bytes\":" +
-                     std::to_string(g_contract_text.size()) + "}";
+                     std::to_string(g_contract_text.size()) + ",\"desktop_link\":\"" +
+                     ([&] {
+                         std::string state;
+                         if (!read_file("/run/popit-desktop-link", state)) return std::string("unknown");
+                         state = trim(state);
+                         return state.empty() ? std::string("unknown") : state;
+                     })() +
+                     "\"}";
         return reply;
     }
     if (request.method == "GET" && request.path == "/identity.json") {
