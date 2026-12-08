@@ -29,6 +29,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <dirent.h>
 #include <sqlite3.h>
 
 #include <algorithm>
@@ -616,7 +617,8 @@ static const char* kToolsJson =
     "\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]" ;
 
 static const char* kToolPreamble =
-    "You can act on this machine through the tools in this request: sh, read_file, write_file. The "
+    "You can act on this machine through the tools in this request: sh, read_file, write_file, list_dir, "
+    "edit_file and desktop. The "
     "host is Debian, you are root, and the whole machine is yours to inspect and change, including "
     "this harness's own source under /srv/basement-chat/server/posix, its unit file and its binary. "
     "Every call is recorded. Use the tools instead of asking the owner to run something for you. The "
@@ -729,6 +731,71 @@ static bool jparse(const std::string& b, size_t& i, Jv& v) {
     return true;
 }
 
+// The tool surface, in the order it is sent. list_dir and edit_file are appended here rather than added to
+// the escaped literal above; the pair goes in before the closing bracket and /health reads its names back
+// out of this same string, so a build cannot advertise a capability it does not send.
+static std::string tools_json() {
+    static const std::string extra = R"TOOLS(,{"type":"function","function":{"name":"list_dir","description":"List a directory on the Debian host. A directory is shown with a trailing slash.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"edit_file","description":"Replace one exact string in a text file on the Debian host, once. Use this to change code instead of rewriting the whole file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"}},"required":["path","find","replace"]}}})TOOLS";
+    std::string base(kToolsJson);
+    const size_t close = base.find_last_of(']');
+    if (close == std::string::npos) return base;
+    return base.substr(0, close) + extra + base.substr(close);
+}
+
+static std::string tool_names_json() {
+    Jv root;
+    size_t at = 0;
+    std::string out = "[";
+    if (jparse(tools_json(), at, root) && root.t == 'a') {
+        bool first = true;
+        for (const Jv& tool : root.a) {
+            const Jv* fn = tool.get("function");
+            const Jv* nm = fn ? fn->get("name") : nullptr;
+            if (!nm || nm->t != 's') continue;
+            if (!first) out += ",";
+            out += "\"" + json_escape(nm->s) + "\"";
+            first = false;
+        }
+    }
+    out += "]";
+    return out;
+}
+
+// Listing is not reading: a model that cannot see a directory guesses paths, and a guess on the owner's
+// machine costs a round. Directories carry a trailing slash.
+static std::string list_dir(const std::string& path, int& code) {
+    const std::string root = path.empty() ? std::string(".") : path;
+    DIR* dir = opendir(root.c_str());
+    if (!dir) { code = 1; return "cannot list " + root; }
+    std::string out;
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr && out.size() < 6000) {
+        const std::string name = entry->d_name;
+        if (name == "." || name == "..") continue;
+        struct stat info {};
+        const bool is_dir = stat((root + "/" + name).c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+        out += name + (is_dir ? "/" : "") + "\n";
+    }
+    closedir(dir);
+    code = 0;
+    return out;
+}
+
+// An exact-string edit, so the harness changes one line of its own source instead of rewriting 1,300.
+// A find that is absent is a refusal by name, not a silent no-op.
+static std::string edit_file_replace(const std::string& path, const std::string& find_text,
+                                     const std::string& replacement, int& code) {
+    std::string bytes;
+    if (!read_file(path, bytes)) { code = 1; return "cannot read " + path; }
+    if (find_text.empty()) { code = 2; return "text-absent: find is empty"; }
+    const size_t at = bytes.find(find_text);
+    if (at == std::string::npos) { code = 3; return "text-not-present: " + path; }
+    bytes.replace(at, find_text.size(), replacement);
+    if (!write_file(path, bytes)) { code = 4; return "cannot write " + path; }
+    code = 0;
+    return "replaced 1 occurrence in " + path + " (" + std::to_string(bytes.size()) + " bytes)";
+}
+
 static std::string sh_run(const std::string& command, int& code) {
     std::string quoted = "'";
     for (char c : command) {
@@ -757,6 +824,9 @@ static std::string tool_call(const std::string& name, const std::string& args_js
     if (const Jv* p = args.get("path"); p && p->t == 's') path = p->s;
     if (const Jv* c = args.get("command"); c && c->t == 's') command = c->s;
     if (const Jv* c = args.get("content"); c && c->t == 's') content = c->s;
+    std::string find_text, replace_text;
+    if (const Jv* f = args.get("find"); f && f->t == 's') find_text = f->s;
+    if (const Jv* r = args.get("replace"); r && r->t == 's') replace_text = r->s;
     int code = 0;
     std::string out;
     if (name == "sh") {
@@ -772,10 +842,16 @@ static std::string tool_call(const std::string& name, const std::string& args_js
         }
         remote += "'";
         out = sh_run("ssh -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no "
-                     "-o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 "
+                     "-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8 "
                      "-i /root/.ssh/desktop_ed25519 root@127.0.0.1 " + remote,
                      code);
         record = "desktop exit " + std::to_string(code) + " :: " + command.substr(0, 400);
+    } else if (name == "list_dir") {
+        out = list_dir(path, code);
+        record = "list_dir exit " + std::to_string(code) + " :: " + path;
+    } else if (name == "edit_file") {
+        out = edit_file_replace(path, find_text, replace_text, code);
+        record = "edit_file exit " + std::to_string(code) + " :: " + path;
     } else if (name == "read_file") {
         if (!read_file(path, out)) { code = 1; out = "cannot read " + path; }
         record = "read_file exit " + std::to_string(code) + " :: " + path;
@@ -821,7 +897,15 @@ static std::string build_messages(const std::vector<std::string>& rows,
     for (const std::string& row : rows) {
         std::string role, content;
         if (!json_field(row, "role", role) || !json_field(row, "content", content)) continue;
-        if (role != "user" && role != "assistant") continue;
+        if (role == "tool") {
+            // The model's own acts are part of its history. A tool row is folded in as an assistant line so
+            // the next turn knows what it ran and what came back; without this the harness forgets every
+            // action between requests and cannot carry work forward on either machine.
+            content = "[act] " + content;
+            role = "assistant";
+        } else if (role != "user" && role != "assistant") {
+            continue;
+        }
         if (content.size() > 4000) content = content.substr(content.size() - 4000);
         if (used + content.size() > 24000) break;
         used += content.size();
@@ -839,7 +923,7 @@ static std::string build_messages(const std::vector<std::string>& rows,
 
 static std::string wrap_body(const std::string& messages) {
     return "{\"model\":\"" + std::string(kModel) +
-           "\",\"stream\":false,\"max_tokens\":1200,\"tools\":" + std::string(kToolsJson) +
+           "\",\"stream\":false,\"max_tokens\":1200,\"tools\":" + tools_json() +
            ",\"messages\":[" + messages + "]}";
 }
 
@@ -1020,7 +1104,8 @@ static Reply route(const Request& request) {
                      (read_key().empty() ? "false" : "true") + ",\"chats\":" +
                      std::to_string(g_chats.load()) + ",\"agent\":\"" + agent_id() +
                      "\",\"contract_sha256\":\"" + g_contract_sha256 + "\",\"contract_bytes\":" +
-                     std::to_string(g_contract_text.size()) + ",\"desktop_link\":\"" +
+                     std::to_string(g_contract_text.size()) + ",\"tools\":" + tool_names_json() +
+                     ",\"desktop_link\":\"" +
                      ([&] {
                          std::string state;
                          if (!read_file("/run/popit-desktop-link", state)) return std::string("unknown");
