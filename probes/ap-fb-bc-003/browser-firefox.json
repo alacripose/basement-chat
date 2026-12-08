@@ -1,0 +1,34 @@
+{
+  "error": "insecure certificate",
+  "capabilities": {
+    "acceptInsecureCerts": false,
+    "browserName": "firefox",
+    "browserVersion": "153.6.0",
+    "platformName": "linux",
+    "setWindowRect": true,
+    "unhandledPromptBehavior": "dismiss and notify",
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0",
+    "moz:buildID": "20261022211647",
+    "moz:headless": true,
+    "moz:platformVersion": "6.12.115+deb13.1-amd64",
+    "moz:processID": 1163482,
+    "moz:profile": "/srv/basement-chat/probes/browser-profile",
+    "moz:shutdownTimeout": 60000,
+    "pageLoadStrategy": "normal",
+    "timeouts": {
+      "implicit": 0,
+      "pageLoad": 300000,
+      "script": 30000
+    },
+    "strictFileInteractability": false,
+    "moz:accessibilityChecks": false,
+    "moz:webdriverClick": true,
+    "moz:windowless": false,
+    "capabilities": {
+      "acceptInsecureCerts": true,
+      "pageLoadStrategy": "eager"
+    },
+    "proxy": {}
+  },
+  "steps": []
+}

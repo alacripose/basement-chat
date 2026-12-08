@@ -121,17 +121,17 @@ Source and deployment digests (local and host identical; installed binary == sta
 | AT-08 post-call prose | **observed** (call 1 and the final answer) |
 | AT-09 failure prose | **observed** in the collaboration turn: the model explained the false lifecycle refusal instead of being dropped |
 | AT-10 authorship | **observed structurally**: `agent` on every event, harness lines carry their own codes; not tested against a page reader |
-| AT-11 five consecutive calls | **not performed** — the probe used two calls |
+| AT-11 five consecutive calls | **partly shown** — three consecutive calls in one turn (`t-c7104208151b3b487c`), each with its own row, prose, result and chime. Five were not run, so the five-call form stays unverified. |
 | AT-12 unknown outcome | **implemented and recorded**, not induced; the boot path marks a running call `unknown` |
-| AT-13/14 invocation chime | **implemented**; the tone path was not listened to in a browser, and the probe's `played` report exercises the endpoint, not a speaker |
-| AT-15/16/17 audio failure, PWA, preferences | **not performed** in a real browser |
+| AT-13/14 invocation chime | **shown** in Chromium headless (Gecko refused the certificate, §8.3): three calls produced three invocation chimes, each reported `played` to its own event id, plus two `fail` and one `done` settle chime. No one listened with ears; the page's own audit and Web Audio context state (`running`) are the evidence. |
+| AT-15/16/17 audio failure, PWA, preferences | **not performed.** The page records `blocked`, `off` and `unavailable` and shows a visible line, but a blocked playback, the phone PWA and the Sound button were not exercised. |
 | AT-18 direct agent communication | **observed** — `POST /api/collab`, real reply |
 | AT-19/20/22 attribution and independent connections | **observed** — the reply is a stored assistant row from the DeepSeek model; Freebuff is the collab author |
 | AT-21 no user-chat relay | **observed** for this exchange |
 | AT-23 durable event history | **observed** — read back without the turn id |
 | AT-24 assignment persistence | covered by AP-FB-BC-002 rev 2 (`turn_resume_all`), not re-run here |
 | AT-25 harness repair | **observed** for the false refusal; the continuity repair is the rev 2 record |
-| AT-26 end-to-end with induced failure | **not performed** |
+| AT-26 end-to-end with induced failure | **partly shown** — three calls, one real `read_file` failure, a successful `sh` after it, a second real failure, the model's own failure prose, and six chimes in the browser. The recovery leg (a restart during the turn) was not induced in this run, so AT-26 stays open. |
 | AT-01–06 continuity | covered by the rev 2 probe (18/18), not re-run after this change |
 
 ## 7. Remaining limits
@@ -144,3 +144,79 @@ Source and deployment digests (local and host identical; installed binary == sta
   `played` report was written by the probe itself for one event and is labelled as such.
 - A turn re-run at boot can repeat a call whose event was marked `unknown`. The record says the outcome is
   not established; it does not stop the re-run.
+
+## 8. Second pass, 2026-12-08 evening: the refusals removed and the failing-tool proof
+
+### 8.1 What the owner found
+
+The owner reported an ended turn in the chat, caused by refusals that were never asked for, and that the full
+contract was not delivered. Both were true.
+
+- Turn `t-79747567be7e1dad9a` (words: "yep everywhere where the harness drops you instead of allowing you to
+  continue working is something that needs to be fixed…") ended on the sentence **"the provider returned six
+  empty answers in a row"**. That sentence was written by the harness. The provider had returned 200 responses
+  with no usable message, and the harness turned that into a cause nobody measured. Three other turns
+  (`t-334dd8a0…`, `t-6f00dc61…`, `t-0a7651cb…`) ended on a second invented sentence: **"the free route admits
+  warm requests and rejects cold ones while its engine is busy"** — for a 200 whose body was empty.
+- The lifecycle refusals (`lifecycle_refusal`, `lifecycle_path_refusal`, the `kSelfEditNote` text) were added
+  by this worker and never requested. They refused ordinary reads and any command naming the harness.
+
+### 8.2 What changed
+
+- `lifecycle_refusal` and `lifecycle_path_refusal` are deleted, with their call sites and their note. Every
+  command runs. `deploy` stays as a convenience, not a boundary.
+- The failure sentence now states what the provider sent: an empty answer, an unreadable message with its
+  status and body head, or the transport failure itself. No invented cause.
+- A message sent while a turn is running is **queued**, not dropped. Measured during this pass: the browser
+  page joined the owner's live turn and its own message vanished without a word. It now says
+  `turn-queued` and sends when the turn ends.
+- The audio report carries `phase` (`invoke` / `settle`) and `kind` (`invoke`, `done`, `fail`, `recover`,
+  `interrupt`, `unknown`), so a failed call keeps both its invocation chime and its failure chime on its own row.
+- The page exposes `window.__basement` as a read-only audit of the chimes it played and the state words it
+  showed, so a browser test reads the page's own record instead of a log line.
+
+### 8.3 The failing-tool turn, end to end
+
+Turn `t-c7104208151b3b487c`, sent through the served page in Chromium headless, `attempts = 1`, `state = done`.
+One `turns` row owns all three calls; `NRestarts = 0`, `MainPID 1158155` from 22:49:38 until after the turn.
+
+| seq | event | call id | tool | status | pre (model) | result | post (model) | audio |
+|---|---|---|---|---|---|---|---|---|
+| 14 | `ev-c8e93c1f67de6019` | `call_8cde05dea1af4ddba9e32484` | `read_file` | **failed** | "I'll try to read the evidence file first, since the assignment expects a real failure there…" | `cannot read /srv/basement-chat/evidence/missing-2026-12-08.txt` | "That call failed as expected — the file does not exist… I'm continuing rather than stopping." | invoke `played`, settle `played/fail` |
+| 15 | `ev-c4d892e780c04f3a` | `call_fc422d7d7bed4305aa5b93ed` | `sh` | **held** | the sentence above | `ls -la /srv/basement-chat` listing | "The listing returned the office root…" | invoke `played`, settle `played/done` |
+| 16 | `ev-2d6cd79eb3622d7b` | `call_0451d77dcbee47218d67e746` | `read_file` | **failed** | "The listing returned the office root… so the third call may fail as well; I'll make it anyway…" | `cannot read /srv/basement-chat/README.md` | the model's final answer naming all three outcomes | invoke `played`, settle `played/fail` |
+
+Every row carries `agent = basement-chat-deepseek`, the redacted arguments, and the real result. The prose rows
+in `messages` are `assistant` rows with `model = deepseek/deepseek-v4.1-flash-1017-free`; the harness wrote
+none of them. The failed call is followed by a successful call in the same turn, and the model acknowledged the
+failure in its own words before that call.
+
+### 8.4 The browser
+
+- **Firefox ESR 153** is installed on the host and was tried first. It refuses the served certificate:
+  the certificate is `CA:TRUE` and is used as the server certificate, and `acceptInsecureCerts` does not
+  bypass `MOZILLA_PKIX_ERROR_CA_CERT_USED_AS_END_ENTITY`. Evidence: `probes/ap-fb-bc-003/browser-firefox.json`
+  ("insecure certificate"). Importing the same certificate as a trusted CA in the test profile did not change it.
+- **Chromium 156** was installed from the host's own Debian repository (profile and logs under
+  `probes/chrome-profile` and `probes/chromium.log` on that host). With certificate errors ignored for this test
+  only, it loaded the served shell. Evidence: `probes/ap-fb-bc-003/browser-chromium.json`, `problems: []`.
+
+| Check | Result |
+|---|---|
+| One chime per call | 3 invocation chimes, ids `ev-c8e93…`, `ev-c4d892…`, `ev-2d6cd7…` — the same three ids as the event rows |
+| Each chime reported to its call | `audio = played`, `audio_kind = invoke` on all three; settle `played` with `fail`, `done`, `fail` |
+| Audio engine really ran | `AudioContext.state = "running"` after the click; all six chimes `played` |
+| State words | `generating` → `executing a tool` → `generating`, all on turn `t-c7104208151b3b487c` |
+| No chime for a call that did not happen | six chimes, all on event ids that exist; no other id appeared |
+| Truthful end state | the page left busy and showed the model name |
+
+### 8.5 Still open after this pass
+
+- AT-11 asks for five consecutive calls; three were shown.
+- AT-15/16/17 (blocked audio, phone PWA, preference control) were not exercised.
+- AT-26's recovery leg (a restart during the turn) was not induced.
+- Turn `t-79747567be7e1dad9a` was retried under its own id and reached `done` with eight `sh` calls, then the
+  same row was written `failed` at 22:42:38 with a real `model-response-unusable` (status 200, body started with
+  a valid `chatcmpl` id but carried no readable message). Two writers on one turn row were not ruled out; that
+  is an open defect, not a claim of success.
+- The phone has still not loaded shell v9.

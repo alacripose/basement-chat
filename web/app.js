@@ -15,9 +15,15 @@ const attachmentDrop = document.getElementById('attachment-drop');
 const soundButton = document.getElementById('sound');
 
 let busy = false;
+let queuedText = '';
 let lastEventSeq = 0;
 let audioWarned = false;
+let lastWord = '';
 const eventMarks = new Set();
+// A read-only audit of what this page actually did, so a browser test reads the page's own record instead of
+// trusting a log line: every chime it played and every state word it showed, in order.
+const auditTrail = { chimes: [], states: [] };
+window.__basement = auditTrail;
 let modelName = '';
 let pendingImage = '';
 const painted = new Set();
@@ -165,6 +171,7 @@ async function chime(kind) {
   if (ctx.state === 'suspended') {
     try { await ctx.resume(); } catch (error) { return 'blocked'; }
   }
+  auditTrail.audioState = ctx.state;
   if (ctx.state !== 'running') return 'blocked';
   const now = ctx.currentTime;
   for (const tone of TONES[kind] || TONES.invoke) {
@@ -190,14 +197,26 @@ function soundLabel() {
   soundButton.title = soundOn ? 'One chime for every tool call' : 'Sounds off — your choice, not a failure';
 }
 
-async function reportAudio(id, status, reason) {
+async function reportAudio(id, status, reason, phase, kind) {
   try {
     await fetch('/api/event/' + encodeURIComponent(id) + '/audio', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: status, reason: reason || '' })
+      body: JSON.stringify({ status: status, reason: reason || '', phase: phase, kind: kind })
     });
   } catch (error) { /* the event keeps 'pending'; nothing is claimed */ }
+}
+
+// One chime for one call, recorded here and reported to that call's row. A sound is never reported for an event
+// id the page did not read, so a call that did not happen cannot produce a chime or a status.
+async function chimeFor(kind, eventId, phase) {
+  const status = await chime(kind);
+  if (eventId) {
+    auditTrail.chimes.push({ id: eventId, kind: kind, phase: phase, status: status, at: new Date().toISOString() });
+    reportAudio(eventId, status, status === 'played' ? '' : 'chime ' + kind, phase, kind);
+    if (phase === 'invoke' && (status === 'blocked' || status === 'unavailable')) soundNotice(status);
+  }
+  return status;
 }
 
 function soundNotice(status) {
@@ -209,16 +228,24 @@ function soundNotice(status) {
 // A truthful state word (Art. 2.6). A turn that has not changed its row for a long time is reported as unknown
 // activity, not as working, because this page has no evidence that work is still happening.
 function turnWord(row) {
+  let word;
   if (row.state === 'running') {
     const age = row.updated_at ? (Date.now() - Date.parse(row.updated_at)) / 1000 : null;
-    if (age !== null && age > 150) return 'state unknown — no activity for ' + Math.round(age) + 's';
-    if (row.phase === 'tool') return 'executing a tool';
-    if (row.phase === 'model') return 'generating';
-    if (row.phase === 'recovering') return 'recovering';
-    return 'working';
+    if (age !== null && age > 150) word = 'state unknown — no activity for ' + Math.round(age) + 's';
+    else if (row.phase === 'tool') word = 'executing a tool';
+    else if (row.phase === 'model') word = 'generating';
+    else if (row.phase === 'recovering') word = 'recovering';
+    else word = 'working';
+  } else if (row.state === 'failed') {
+    word = 'turn failed';
+  } else {
+    word = 'ready';
   }
-  if (row.state === 'failed') return 'turn failed';
-  return 'ready';
+  if (word !== lastWord) {
+    lastWord = word;
+    auditTrail.states.push({ word: word, turn: row.turn || '', at: new Date().toISOString() });
+  }
+  return word;
 }
 
 function mark(key) {
@@ -245,21 +272,18 @@ async function paintEvents(turn) {
     }
     if (mark('call|' + event.id)) {
       bubble('tool', who + ' · ' + event.tool + ' · ' + actLine(event.args || ''), event.at, null);
-      chime('invoke').then(function (status) {
-        reportAudio(event.id, status, status === 'played' ? '' : 'invocation chime');
-        if (status === 'blocked' || status === 'unavailable') soundNotice(status);
-      });
+      chimeFor('invoke', event.id, 'invoke');
     }
     if (event.status !== 'running' && mark('settle|' + event.id)) {
       if (event.status === 'held') {
         bubble('tool', '→ ' + actLine(event.result || 'no output'), event.at, null);
-        chime('done');
+        chimeFor('done', event.id, 'settle');
       } else if (event.status === 'unknown') {
         systemLine('Outcome unknown: ' + event.tool + ' — ' + (event.recovery || 'the harness has no record of how it ended'), 'unknown', 'refused');
-        chime('interrupt');
+        chimeFor('interrupt', event.id, 'settle');
       } else {
         systemLine('Tool failed: ' + actLine(event.result || event.status), event.status, 'refused');
-        chime('fail');
+        chimeFor('fail', event.id, 'settle');
       }
     }
     if (event.post && mark('text|' + event.at + '|' + event.post.slice(0, 60))) {
@@ -431,9 +455,18 @@ async function followTurn(id) {
 }
 
 async function sendText(text) {
-  if (busy) return;
   const clean = text.trim();
   if (!clean) return;
+  // A message sent while another turn is running is kept, not dropped. The old code returned here and the words
+  // vanished from a page that looked idle (measured 2026-12-08: a browser joined the owner's live turn and its
+  // own message was lost without a word).
+  if (busy) {
+    queuedText = clean;
+    input.value = '';
+    input.style.height = 'auto';
+    systemLine('A turn is still running. Your message is queued and sends when it ends.', 'turn-queued', 'quiet');
+    return;
+  }
   const picture = pendingImage;
   bubble('user', clean, null, null, picture);
   input.value = '';
@@ -477,6 +510,11 @@ async function sendText(text) {
     if (delivered) await history().catch(function () {});
     setBusy(false);
     input.focus();
+    if (queuedText) {
+      const next = queuedText;
+      queuedText = '';
+      setTimeout(function () { sendText(next); }, 0);
+    }
   }
 }
 
@@ -497,6 +535,11 @@ async function resumeTurn() {
     systemLine('Refused: ' + (answer.error || answer.code || 'the turn failed'), answer.code, 'refused');
   }
   setBusy(false);
+  if (queuedText) {
+    const next = queuedText;
+    queuedText = '';
+    setTimeout(function () { sendText(next); }, 0);
+  }
 }
 
 // The browser only allows sound after one gesture. This is that gesture, and the choice is kept on the device.

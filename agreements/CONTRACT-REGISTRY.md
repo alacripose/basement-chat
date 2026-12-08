@@ -67,7 +67,20 @@ Completion rule (§Schedule 1): a row is complete only when its identity is veri
   2026-12-08 against the live model; rows in `probes/ap-fb-bc-003/`. The two real calls carry the model's
   own pre- and post-call prose, and the coordination message was answered by the DeepSeek Civilian.
 - AP-FB-BC-003 lifecycle probe: `probes/2026-12-08-ap-fb-bc-003-refusal-check.sh` — **4 passed, 0 failed**;
-  output in `probes/ap-fb-bc-003/refusal-check.txt`. A quoted `>=` read is allowed; a teardown is still refused.
+  output in `probes/ap-fb-bc-003/refusal-check.txt`. This probe was written while the refusals still existed.
+  The owner ruled on 2026-12-08 that those refusals were never asked for, and they are now deleted: the probe
+  records a boundary that no longer applies and is kept only as the evidence of that pass.
+- AP-FB-BC-003 failing-tool proof: turn `t-c7104208151b3b487c`, three calls in one `turns` row
+  (`read_file` failed, `sh` held, `read_file` failed), each with the model's own pre- and post-call prose,
+  its arguments and its real result; audio `played` on every invocation and `played/fail`, `played/done`,
+  `played/fail` on its settle. `NRestarts = 0`, one `MainPID` throughout. Record §8.3.
+- AP-FB-BC-003 browser proof: `probes/2026-12-08-ap-fb-bc-003-browser-chromium.mjs` via
+  `…-browser-chromium.sh` on the host — Chromium 156, `problems: []`, three invocation chimes on the same three
+  event ids, two `fail` and one `done` settle chime, state words `generating` / `executing a tool`,
+  `AudioContext.state = "running"`. Evidence `probes/ap-fb-bc-003/browser-chromium.json`.
+- AP-FB-BC-003 browser attempt, refused: the host's Firefox ESR 153 cannot load the served certificate — it is
+  `CA:TRUE` and used as the server certificate, which Firefox rejects and `acceptInsecureCerts` does not bypass.
+  Evidence `probes/ap-fb-bc-003/browser-firefox.json` ("insecure certificate").
 - Deployed digests: `basement_chat_posix.cpp 7ef9ea7d…fe6fbe4`, `app.js 0e4cd229…417789b`,
   `index.html 2a10f683…545c0c2`, `sw.js 31b78792…e3a2dd`, installed `basement-chat-posix 749d8b78…70e64e9`;
   local and host sources are identical and the installed binary equals the staged binary.

@@ -1,0 +1,5 @@
+Work this assignment with your tools, one call at a time, and do not stop when a call fails.
+1. Call read_file on /srv/basement-chat/evidence/missing-2026-12-08.txt . This file does not exist, so the call will fail for real.
+2. Then call sh with: ls -la /srv/basement-chat
+3. Then call read_file on /srv/basement-chat/README.md
+Before each call write one short sentence that says what you will do and why. After each result write one short sentence that says what it returned. If a call fails, say plainly that it failed, then continue to the next call. Do not stop after the failure; the assignment is not complete until all three calls are done and you have answered.
