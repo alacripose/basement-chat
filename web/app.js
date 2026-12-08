@@ -232,6 +232,7 @@ async function sendText(text) {
     if (!response.ok) {
       // One action, one line. The reason the server gave leads, so a refused send is never a bare code.
       systemLine('Refused: ' + (data.detail || data.error || response.status), data.error, 'refused');
+      if (data.error === 'model-key-absent') stateLine.textContent = 'no model key';
       return;
     }
     if (data.model) {
@@ -325,7 +326,10 @@ async function boot() {
     modelName = health.model || '';
     stateLine.textContent = 'reading history';
     await soon(history(), 8000, 'history');
-    stateLine.textContent = health.key ? (modelName || 'no model configured') : 'no model key';
+    // The label names the model the token asks for. A missing key is only ever stated after the server refuses
+    // a send for that reason: a health flag read once at boot is not evidence, and painting "no model key" from
+    // it told the owner his key was gone while every request was working.
+    stateLine.textContent = modelName || 'model unknown';
     // A missing key is a state of the header, not a sentence in the log: printing it here would put a second
     // refusal on the page for the first send, which is the same action it is reporting.
   } catch (error) {

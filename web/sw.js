@@ -4,7 +4,10 @@
 // fixed on disk kept being answered by the old script out of the cache while the network and curl both
 // read the new one; the page then reported "identity unreadable" and the digests never rendered.
 // The cache name is the version, and activate deletes only names that differ, so the string changes here.
-const SHELL = 'basement-chat-v5';
+// v6: app.js no longer states "no model key" from a boot-time health flag, and a chat reply now names the
+// model the token asks for. The version string changes so a phone holding v5 drops the old shell instead of
+// keeping a label that was already wrong.
+const SHELL = 'basement-chat-v6';
 const FILES = ['/', '/styles.css', '/app.js', '/icon.svg', '/manifest.webmanifest'];
 const UNCACHED = ['/install', '/install.js', '/install.css', '/contour-boot.js', '/identity.json', '/health', '/basement-chat.cer', '/ca.cer'];
 

@@ -42,6 +42,8 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
+#include <atomic>
+#include <chrono>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -481,6 +483,424 @@ static std::string refuse_rows(int limit) {
     return body;
 }
 
+// The worker calls the same executor and the same row writer a model tool call uses, so it is declared here
+// rather than given a second implementation of either.
+static std::string tool_call(const std::string& name, const std::string& args_json, std::string& record);
+static void store_row(const char* role, const std::string& content, const std::string& model,
+                      const std::string& request_id);
+
+// Declared here because the document store is written before the shell runner and the column reader, and this
+// file keeps one implementation of each rather than a local copy to dodge the ordering.
+static std::string sh_run(const std::string& command, int& code);
+static std::string column_text(sqlite3_stmt* stmt, int index);
+
+// ------------------------------------------------------------ documents (AP-FB-BC-001 Art. 5)
+// A governing document is ingested as a document, not squeezed into a chat message: the original text is written
+// to disk under its own hash and the row records name, length, hash, path and status. A chat may name a document
+// and receive its whole text; the stored file stays the authority and the copy in the prompt is a derivative.
+static std::string document_dir() { return g_data + "/documents"; }
+
+static bool document_save(const std::string& name, const std::string& text, std::string& id_out) {
+    std::string digest = sha256_hex(text);
+    std::string id = "doc-" + digest.substr(0, 16);
+    int code = 0;
+    sh_run("mkdir -p " + document_dir(), code);
+    std::string path = document_dir() + "/" + id + ".txt";
+    if (!write_file(path, text)) return false;
+    sqlite3* db = db_open();
+    if (!db) return false;
+    sqlite3_stmt* q = nullptr;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO documents(id, name, media_type, bytes, sha256, path,"
+                               " status, note, created_at) VALUES(?,?,?,?,?,?,'complete',?,?)",
+                           -1, &q, nullptr) == SQLITE_OK) {
+        std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, name.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, "text/plain", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 4, static_cast<long long>(text.size()));
+        sqlite3_bind_text(q, 5, digest.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 6, path.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 7, "stored whole; nothing truncated", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 8, at.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    if (ok) id_out = id;
+    return ok;
+}
+
+// Reads the stored copy back. If the file cannot be read the call refuses by name rather than returning an
+// empty document, because an empty string is indistinguishable from a document that legitimately has none.
+static bool document_text(const std::string& id, std::string& text, std::string& meta) {
+    sqlite3* db = db_open();
+    if (!db) return false;
+    std::string path, name, sha;
+    long long bytes = 0;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT path, name, sha256, bytes FROM documents WHERE id = ?", -1, &q,
+                           nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            path = column_text(q, 0);
+            name = column_text(q, 1);
+            sha = column_text(q, 2);
+            bytes = sqlite3_column_int64(q, 3);
+        }
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    if (path.empty()) return false;
+    if (!read_file(path, text)) return false;
+    meta = name + " [" + id + ", " + std::to_string(bytes) + " bytes, sha256 " + sha.substr(0, 16) + "…]";
+    return true;
+}
+
+static std::string document_list_json() {
+    std::string body = "{\"documents\":[";
+    bool first = true;
+    sqlite3* db = db_open();
+    if (db) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT id, name, bytes, sha256, status, created_at FROM documents"
+                                   " ORDER BY created_at DESC LIMIT 100", -1, &q, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                if (!first) body += ",";
+                first = false;
+                body += "{\"id\":\"" + json_escape(column_text(q, 0)) + "\",\"name\":\"" +
+                        json_escape(column_text(q, 1)) + "\",\"bytes\":" +
+                        std::to_string(sqlite3_column_int64(q, 2)) + ",\"sha256\":\"" +
+                        json_escape(column_text(q, 3)) + "\",\"status\":\"" +
+                        json_escape(column_text(q, 4)) + "\",\"created_at\":\"" +
+                        json_escape(column_text(q, 5)) + "\"}";
+            }
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+    }
+    return body + "]}";
+}
+
+// ------------------------------------------------------------ assignments (AP-BC-001 Art. 4-6)
+// The worker below is the difference between "continues without a new user message" and a paragraph claiming it:
+// it performs one authorised step at a time, stores the tool's real record and output, settles the assignment's
+// state from its steps, and reports the runtime state when it cannot continue. No progress message is written in
+// place of an operation.
+static std::atomic<bool> g_worker_running{false};
+static std::atomic<long long> g_worker_ticks{0};
+static std::atomic<long long> g_worker_ops{0};
+static std::mutex g_asg_mutex;
+
+static std::string column_text(sqlite3_stmt* stmt, int index) {
+    const char* value = reinterpret_cast<const char*>(sqlite3_column_text(stmt, index));
+    return std::string(value ? value : "");
+}
+
+static std::string assignment_new_id(const std::string& title) {
+    static long long seq = 0;
+    return "asg-" + sha256_hex(utc_iso() + "|" + title + "|" + std::to_string(++seq)).substr(0, 12);
+}
+
+// The state is computed from the steps, never asserted: a failure blocks the assignment with the tool's own
+// record as the reason, an empty queue completes it, anything else is still active.
+static void assignment_settle(const std::string& id, const std::string& failure) {
+    sqlite3* db = db_open();
+    if (!db) return;
+    long long pending = 0, failed = 0;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT state, COUNT(*) FROM assignment_steps WHERE assignment_id = ?"
+                               " GROUP BY state", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            std::string state = column_text(q, 0);
+            long long count = sqlite3_column_int64(q, 1);
+            if (state == "pending") pending += count;
+            if (state == "failed") failed += count;
+        }
+        sqlite3_finalize(q);
+    }
+    std::string state = failed > 0 ? "blocked" : (pending == 0 ? "completed" : "active");
+    sqlite3_stmt* u = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE assignments SET state = ?, blocked_reason = ?, updated_at = ?"
+                               " WHERE id = ? AND state NOT IN ('cancelled','suspended')",
+                           -1, &u, nullptr) == SQLITE_OK) {
+        std::string at = utc_iso();
+        if (!failure.empty()) sqlite3_bind_text(u, 2, failure.c_str(), -1, SQLITE_TRANSIENT);
+        else if (failed == 0) sqlite3_bind_null(u, 2);
+        else sqlite3_bind_text(u, 2, "a step failed", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(u, 1, state.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(u, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(u, 4, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(u);
+        sqlite3_finalize(u);
+    }
+    sqlite3_close(db);
+}
+
+static bool assignment_create(const std::string& title, const std::string& objective,
+                              const std::string& authority, const std::string& acceptance,
+                              const std::vector<std::pair<std::string, std::string>>& steps,
+                              std::string& id_out) {
+    sqlite3* db = db_open();
+    if (!db) return false;
+    std::string id = assignment_new_id(title), at = utc_iso();
+    bool ok = false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "INSERT INTO assignments(id, title, objective, authority, acceptance, state,"
+                               " created_at, updated_at) VALUES(?,?,?,?,?,'active',?,?)",
+                           -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, title.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, objective.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 4, authority.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 5, acceptance.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 6, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 7, at.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(stmt) == SQLITE_DONE;
+        sqlite3_finalize(stmt);
+    }
+    long long seq = 1;
+    for (const auto& step : steps) {
+        if (!ok) break;
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, "INSERT INTO assignment_steps(assignment_id, seq, tool, arguments, state)"
+                                   " VALUES(?,?,?,?,'pending')", -1, &q, nullptr) != SQLITE_OK) {
+            ok = false;
+            break;
+        }
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, seq++);
+        sqlite3_bind_text(q, 3, step.first.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, step.second.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    if (!ok) return false;
+    id_out = id;
+    return true;
+}
+
+// One authorised substantive operation, or a named reason why none ran.
+static bool assignment_step_once(std::string& detail) {
+    std::string id, tool, args;
+    long long seq = 0;
+    bool found = false;
+    sqlite3* db = db_open();
+    if (!db) { detail = "store-absent"; return false; }
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT s.assignment_id, s.seq, s.tool, s.arguments FROM assignment_steps s"
+                               " JOIN assignments a ON a.id = s.assignment_id"
+                               " WHERE s.state = 'pending' AND a.state = 'active'"
+                               " ORDER BY s.assignment_id, s.seq LIMIT 1", -1, &q, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            id = column_text(q, 0);
+            seq = sqlite3_column_int64(q, 1);
+            tool = column_text(q, 2);
+            args = column_text(q, 3);
+            found = true;
+        }
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    if (!found) { detail = "no-pending-step"; return false; }
+
+    std::string record;
+    std::string output = tool_call(tool, args, record);
+    bool held = record.find(" exit 0 ") != std::string::npos;
+
+    sqlite3* w = db_open();
+    if (!w) { detail = "store-absent"; return false; }
+    std::string at = utc_iso();
+    sqlite3_stmt* ins = nullptr;
+    if (sqlite3_prepare_v2(w, "INSERT INTO assignment_ops(assignment_id, seq, tool, arguments, record,"
+                               " output, outcome, at) VALUES(?,?,?,?,?,?,?,?)",
+                           -1, &ins, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(ins, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(ins, 2, seq);
+        sqlite3_bind_text(ins, 3, tool.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 4, args.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 5, record.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 6, output.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 7, held ? "held" : "failed", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 8, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(ins);
+        sqlite3_finalize(ins);
+    }
+    sqlite3_stmt* upd = nullptr;
+    if (sqlite3_prepare_v2(w, "UPDATE assignment_steps SET state = ?, at = ?"
+                              " WHERE assignment_id = ? AND seq = ?", -1, &upd, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(upd, 1, held ? "done" : "failed", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(upd, 2, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(upd, 3, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(upd, 4, seq);
+        sqlite3_step(upd);
+        sqlite3_finalize(upd);
+    }
+    sqlite3_close(w);
+
+    // The operation is also an ordinary tool row, so the page's activity list shows what the worker did with the
+    // same shape a model tool call has; the request id names the assignment it belongs to.
+    store_row("tool", record + "\n" + output.substr(0, 2000), kModel, "assignment:" + id);
+    assignment_settle(id, held ? std::string() : record);
+    if (held) g_worker_ops.fetch_add(1);
+    detail = record;
+    return held;
+}
+
+static void assignment_worker_loop() {
+    g_worker_running.store(true);
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        g_worker_ticks.fetch_add(1);
+        std::lock_guard<std::mutex> guard(g_asg_mutex);
+        std::string detail;
+        assignment_step_once(detail);
+    }
+}
+
+static std::string assignment_runtime_json() {
+    std::string body = "{\"worker\":\"" + std::string(g_worker_running.load() ? "running" : "stopped") +
+                       "\",\"ticks\":" + std::to_string(g_worker_ticks.load()) +
+                       ",\"ops_done\":" + std::to_string(g_worker_ops.load());
+    sqlite3* db = db_open();
+    if (db) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT state, COUNT(*) FROM assignments GROUP BY state", -1, &q, nullptr) ==
+            SQLITE_OK) {
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                body += ",\"" + column_text(q, 0) + "\":" + std::to_string(sqlite3_column_int64(q, 1));
+            }
+            sqlite3_finalize(q);
+        }
+        sqlite3_stmt* p = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM assignment_steps WHERE state = 'pending'", -1, &p,
+                               nullptr) == SQLITE_OK) {
+            if (sqlite3_step(p) == SQLITE_ROW) body += ",\"pending_steps\":" + std::to_string(sqlite3_column_int64(p, 0));
+            sqlite3_finalize(p);
+        }
+        sqlite3_close(db);
+    }
+    return body + "}";
+}
+
+static std::string assignment_one_json(const std::string& id, bool& found) {
+    found = false;
+    std::string body = "{";
+    sqlite3* db = db_open();
+    if (!db) return "{}";
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT title, objective, authority, acceptance, state, blocked_reason,"
+                               " created_at, updated_at FROM assignments WHERE id = ?", -1, &q, nullptr) ==
+        SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            found = true;
+            body += "\"id\":\"" + json_escape(id) + "\",\"title\":\"" + json_escape(column_text(q, 0)) +
+                    "\",\"objective\":\"" + json_escape(column_text(q, 1)) + "\",\"authority\":\"" +
+                    json_escape(column_text(q, 2)) + "\",\"acceptance\":\"" + json_escape(column_text(q, 3)) +
+                    "\",\"state\":\"" + json_escape(column_text(q, 4)) + "\",\"blocked_reason\":\"" +
+                    json_escape(column_text(q, 5)) + "\",\"created_at\":\"" + json_escape(column_text(q, 6)) +
+                    "\",\"updated_at\":\"" + json_escape(column_text(q, 7)) + "\"";
+        }
+        sqlite3_finalize(q);
+    }
+    if (found) {
+        body += ",\"steps\":[";
+        bool first = true;
+        if (sqlite3_prepare_v2(db, "SELECT seq, tool, arguments, state FROM assignment_steps"
+                                   " WHERE assignment_id = ? ORDER BY seq", -1, &q, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                if (!first) body += ",";
+                first = false;
+                body += "{\"seq\":" + std::to_string(sqlite3_column_int64(q, 0)) + ",\"tool\":\"" +
+                        json_escape(column_text(q, 1)) + "\",\"arguments\":\"" +
+                        json_escape(column_text(q, 2)) + "\",\"state\":\"" + json_escape(column_text(q, 3)) +
+                        "\"}";
+            }
+            sqlite3_finalize(q);
+        }
+        body += "],\"operations\":[";
+        first = true;
+        if (sqlite3_prepare_v2(db, "SELECT seq, tool, record, outcome, at, substr(output,1,400)"
+                                   " FROM assignment_ops WHERE assignment_id = ? ORDER BY id", -1, &q,
+                               nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                if (!first) body += ",";
+                first = false;
+                body += "{\"seq\":" + std::to_string(sqlite3_column_int64(q, 0)) + ",\"tool\":\"" +
+                        json_escape(column_text(q, 1)) + "\",\"record\":\"" + json_escape(column_text(q, 2)) +
+                        "\",\"outcome\":\"" + json_escape(column_text(q, 3)) + "\",\"at\":\"" +
+                        json_escape(column_text(q, 4)) + "\",\"output\":\"" + json_escape(column_text(q, 5)) +
+                        "\"}";
+            }
+            sqlite3_finalize(q);
+        }
+        body += "]";
+    }
+    sqlite3_close(db);
+    return body + "}";
+}
+
+static std::string assignment_list_json() {
+    std::string body = "{\"assignments\":[";
+    bool first = true;
+    sqlite3* db = db_open();
+    if (db) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT id, title, state, updated_at FROM assignments"
+                                   " ORDER BY created_at DESC LIMIT 50", -1, &q, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(q) == SQLITE_ROW) {
+                if (!first) body += ",";
+                first = false;
+                body += "{\"id\":\"" + json_escape(column_text(q, 0)) + "\",\"title\":\"" +
+                        json_escape(column_text(q, 1)) + "\",\"state\":\"" + json_escape(column_text(q, 2)) +
+                        "\",\"updated_at\":\"" + json_escape(column_text(q, 3)) + "\"}";
+            }
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+    }
+    return body + "]}";
+}
+
+static bool assignment_set_state(const std::string& id, const std::string& state,
+                                 const std::string& reason) {
+    sqlite3* db = db_open();
+    if (!db) return false;
+    bool ok = false;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE assignments SET state = ?, blocked_reason = ?, updated_at = ?"
+                               " WHERE id = ?", -1, &q, nullptr) == SQLITE_OK) {
+        std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, state.c_str(), -1, SQLITE_TRANSIENT);
+        if (reason.empty()) sqlite3_bind_null(q, 2);
+        else sqlite3_bind_text(q, 2, reason.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, id.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    return ok;
+}
+
+static void assignment_requeue_failed(const std::string& id) {
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE assignment_steps SET state = 'pending'"
+                               " WHERE assignment_id = ? AND state = 'failed'", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+}
+
 static bool store_init() {
     sqlite3* db = db_open();
     if (!db) {
@@ -510,7 +930,24 @@ static bool store_init() {
              // POSTed into a route the door did not have, so every refusal answered 405 and was lost: the
              // evidence path named in the family rule led nowhere. A refusal is now a stored row.
              "CREATE TABLE IF NOT EXISTS refusals(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,"
-             " code TEXT NOT NULL, surface TEXT NOT NULL);");
+             " code TEXT NOT NULL, surface TEXT NOT NULL);"
+             // AP-FB-BC-001 Art. 5: a governing document is preserved as a document, under its own hash, with its
+             // own length and status. The file on disk is the authority; anything read into a prompt is a copy.
+             "CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, name TEXT NOT NULL,"
+             " media_type TEXT, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, path TEXT NOT NULL,"
+             " status TEXT NOT NULL, note TEXT, created_at TEXT NOT NULL);"
+             // AP-BC-001 Art. 4-6. An assignment is durable state: its objective, its authorised steps and every
+             // operation it performed are their own rows, so a restarted process finds the work where it stopped
+             // instead of reconstructing it from a transcript.
+             "CREATE TABLE IF NOT EXISTS assignments(id TEXT PRIMARY KEY, title TEXT, objective TEXT,"
+             " authority TEXT, acceptance TEXT, state TEXT NOT NULL, blocked_reason TEXT,"
+             " created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+             "CREATE TABLE IF NOT EXISTS assignment_steps(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+             " assignment_id TEXT NOT NULL, seq INTEGER NOT NULL, tool TEXT NOT NULL, arguments TEXT NOT NULL,"
+             " state TEXT NOT NULL, at TEXT);"
+             "CREATE TABLE IF NOT EXISTS assignment_ops(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+             " assignment_id TEXT NOT NULL, seq INTEGER NOT NULL, tool TEXT NOT NULL, arguments TEXT NOT NULL,"
+             " record TEXT NOT NULL, output TEXT, outcome TEXT NOT NULL, at TEXT NOT NULL);");
     }
     sqlite3_close(db);
     return held;
@@ -1341,10 +1778,24 @@ static Reply handle_api_chat(const Request& request) {
         return reply;
     }
     text = trim(text);
-    if (text.size() > 8000) {
-        reply.status = 413;
-        reply.body = json_error("text-too-long", "the message is over 8000 bytes");
-        return reply;
+    // The 8,000-byte ceiling that used to sit here (“the message is over 8000 bytes”) was an application
+    // invention, not a requirement: nothing downstream asked for it and no register authorised it. It is gone.
+    // A long message is now stored in full and sent in full; if the provider refuses it, that refusal names the
+    // provider and the message stays stored, so a dependency limit is reported rather than pre-empted.
+    // A chat may name a registered document instead of pasting it: the whole document is carried in the prompt
+    // with its identity, so the model reads the stored source rather than a paraphrase of it.
+    std::string document_id;
+    json_field(request.body, "document", document_id);
+    if (!document_id.empty()) {
+        std::string doc_text, meta;
+        if (!document_text(document_id, doc_text, meta)) {
+            reply.status = 404;
+            reply.body = json_error("document-absent",
+                                    document_id + " is not a document this harness holds");
+            return reply;
+        }
+        text = "[governing document " + meta + " — full text follows, nothing truncated]\n\n" + doc_text +
+               "\n\n[owner message]\n" + text;
     }
     std::string image;
     json_field(request.body, "image", image);
@@ -1498,9 +1949,11 @@ static Reply handle_api_chat(const Request& request) {
                 "again shortly or use a metered key");
         return reply;
     }
-    json_field(upstream_body, "model", model);
+    // The model this row is labelled with is the one the token names, because that is what was requested and
+    // what the key is entitled to. The provider answers with its own alias for the same route (the free suffix
+    // is dropped in the echo), and storing that echo made a stored row claim a model nobody asked for.
+    model = kModel;
     json_field(upstream_body, "id", request_id);
-    if (model.empty()) model = kModel;
     store_row("user", text);
     store_row("assistant", content, model, request_id);
     // The same turn lands in two memory planes as well as the message list: working memory holds the
@@ -1509,8 +1962,10 @@ static Reply handle_api_chat(const Request& request) {
     plane_write("working", "objective", text, "", plane_digest);
     plane_write("episodic", request_id.empty() ? utc_iso() : request_id, text, content.substr(0, 400),
                 plane_digest);
-    reply.body = "{\"reply\":\"" + json_escape(content) + "\",\"at\":\"" + utc_iso() + "\"";
-    reply.body += ",\"model\":\"" + json_escape(model) + "\"";
+    // One model field, naming the model the token asks for. Two were written here by mistake, and a JSON object
+    // with a repeated key is exactly the kind of thing a client parses differently.
+    reply.body = "{\"reply\":\"" + json_escape(content) + "\",\"at\":\"" + utc_iso() +
+                 "\",\"model\":\"" + json_escape(model) + "\"";
     if (!request_id.empty()) reply.body += ",\"request_id\":\"" + json_escape(request_id) + "\"";
     reply.body += "}";
     return reply;
@@ -1533,8 +1988,7 @@ static Reply route(const Request& request) {
                          if (!read_file("/run/popit-desktop-link", state)) return std::string("unknown");
                          state = trim(state);
                          return state.empty() ? std::string("unknown") : state;
-                     })() +
-                     "\"}";
+                     })() + "\",\"assignments\":" + assignment_runtime_json() + "}";
         return reply;
     }
     if (request.method == "GET" && request.path == "/identity.json") {
@@ -1613,6 +2067,161 @@ static Reply route(const Request& request) {
         store_row("tool", record + "\n" + output.substr(0, 2000), kModel, "page");
         reply.body = "{\"tool\":\"" + json_escape(tool) + "\",\"record\":\"" + json_escape(record) +
                      "\",\"output\":\"" + json_escape(output) + "\"}";
+        return reply;
+    }
+    // AP-FB-BC-001 Art. 5: ingest a document, list what is held, read one back whole.
+    if (request.path == "/api/document" || request.path.rfind("/api/document/", 0) == 0) {
+        if (request.method == "GET" && request.path == "/api/document") {
+            reply.body = document_list_json();
+            return reply;
+        }
+        if (request.method == "POST" && request.path == "/api/document") {
+            std::string name, text, path;
+            json_field(request.body, "name", name);
+            json_field(request.body, "text", text);
+            json_field(request.body, "path", path);
+            // A document that is already a file on this host may be ingested by path, but only from the harness's
+            // own incoming directory: a path outside it is refused by name rather than followed.
+            if (text.empty() && !path.empty()) {
+                std::string incoming = g_data + "/incoming/";
+                if (path.rfind(incoming, 0) != 0) {
+                    reply.status = 400;
+                    reply.body = json_error("document-path-refused",
+                                            path + " is outside " + incoming);
+                    return reply;
+                }
+                if (!read_file(path, text)) {
+                    reply.status = 404;
+                    reply.body = json_error("document-unreadable", path);
+                    return reply;
+                }
+            }
+            if (name.empty() || text.empty()) {
+                reply.status = 400;
+                reply.body = json_error("document-incomplete",
+                                        "send {\"name\":\"AP-…\",\"text\":\"…full text…\"}");
+                return reply;
+            }
+            std::string id;
+            if (!document_save(name, text, id)) {
+                reply.status = 500;
+                reply.body = json_error("document-store-refused", "the document could not be stored whole");
+                return reply;
+            }
+            reply.body = "{\"id\":\"" + json_escape(id) + "\",\"bytes\":" + std::to_string(text.size()) +
+                         ",\"sha256\":\"" + sha256_hex(text) + "\",\"status\":\"complete\"}";
+            return reply;
+        }
+        std::string id = request.path.substr(std::string("/api/document/").size());
+        std::string text, meta;
+        if (request.method == "GET" && !id.empty()) {
+            if (!document_text(id, text, meta)) {
+                reply.status = 404;
+                reply.body = json_error("document-absent", id + " is not a document this harness holds");
+                return reply;
+            }
+            reply.body = "{\"id\":\"" + json_escape(id) + "\",\"identity\":\"" + json_escape(meta) +
+                         "\",\"bytes\":" + std::to_string(text.size()) + ",\"sha256\":\"" +
+                         sha256_hex(text) + "\",\"text\":\"" + json_escape(text) + "\"}";
+            return reply;
+        }
+        reply.status = 404;
+        reply.body = json_error("document-route-absent", request.method + " " + request.path);
+        return reply;
+    }
+    // AP-BC-001 Art. 6: an assignment is created, read, cancelled, suspended and resumed by name. A cancel keeps
+    // every step and operation row, so stopping work never deletes its evidence.
+    if (request.path == "/api/assignment" || request.path.rfind("/api/assignment/", 0) == 0) {
+        if (request.method == "GET" && request.path == "/api/assignment") {
+            reply.body = assignment_list_json();
+            return reply;
+        }
+        if (request.method == "POST" && request.path == "/api/assignment") {
+            std::string title, objective, authority, acceptance;
+            json_field(request.body, "title", title);
+            json_field(request.body, "objective", objective);
+            json_field(request.body, "authority", authority);
+            json_field(request.body, "acceptance", acceptance);
+            std::vector<std::pair<std::string, std::string>> steps;
+            size_t at = 0;
+            Jv parsed;
+            if (jparse(request.body, at, parsed)) {
+                if (const Jv* list = parsed.get("steps"); list && list->t == 'a') {
+                    for (const Jv& entry : list->a) {
+                        std::string tool, args = "{}";
+                        if (const Jv* t = entry.get("tool"); t && t->t == 's') tool = t->s;
+                        if (const Jv* a = entry.get("arguments"); a) {
+                            if (a->t == 's') args = a->s;
+                            else if (a->t == 'o') {
+                                args = "{";
+                                bool first = true;
+                                for (const auto& kv : a->o) {
+                                    if (!first) args += ",";
+                                    first = false;
+                                    args += "\"" + json_escape(kv.first) + "\":\"" +
+                                            json_escape(kv.second.s) + "\"";
+                                }
+                                args += "}";
+                            }
+                        }
+                        if (!tool.empty()) steps.push_back({tool, args});
+                    }
+                }
+            }
+            if (title.empty() || steps.empty()) {
+                reply.status = 400;
+                reply.body = json_error("assignment-incomplete",
+                                        "send {\"title\":\"…\",\"steps\":[{\"tool\":\"sh\","
+                                        "\"arguments\":{\"command\":\"hostname\"}}]}");
+                return reply;
+            }
+            std::string id;
+            if (!assignment_create(title, objective, authority, acceptance, steps, id)) {
+                reply.status = 500;
+                reply.body = json_error("assignment-store-refused", "the assignment could not be stored");
+                return reply;
+            }
+            reply.body = "{\"id\":\"" + json_escape(id) + "\",\"steps\":" +
+                         std::to_string(steps.size()) + ",\"state\":\"active\"}";
+            return reply;
+        }
+        std::string rest = request.path.substr(std::string("/api/assignment/").size());
+        std::string id = rest, verb;
+        size_t slash = rest.find('/');
+        if (slash != std::string::npos) {
+            id = rest.substr(0, slash);
+            verb = rest.substr(slash + 1);
+        }
+        bool found = false;
+        std::string record = assignment_one_json(id, found);
+        if (!found) {
+            reply.status = 404;
+            reply.body = json_error("assignment-absent", id + " is not an assignment this harness holds");
+            return reply;
+        }
+        if (request.method == "GET" && verb.empty()) {
+            reply.body = record;
+            return reply;
+        }
+        if (request.method == "POST" && verb == "cancel") {
+            assignment_set_state(id, "cancelled", "owner-cancelled");
+            reply.body = assignment_one_json(id, found);
+            return reply;
+        }
+        if (request.method == "POST" && verb == "suspend") {
+            assignment_set_state(id, "suspended", "owner-suspended");
+            reply.body = assignment_one_json(id, found);
+            return reply;
+        }
+        if (request.method == "POST" && verb == "resume") {
+            assignment_requeue_failed(id);
+            assignment_set_state(id, "active", "");
+            assignment_settle(id, "");
+            reply.body = assignment_one_json(id, found);
+            return reply;
+        }
+        reply.status = 404;
+        reply.body = json_error("assignment-verb-unknown", verb.empty() ? "GET only" : verb);
         return reply;
     }
     // The contour audit's evidence path: a refusal is recorded by name and can be read back, so "refused" is
@@ -1880,6 +2489,9 @@ int main(int argc, char** argv) {
     if (!make_tls(error)) { printf("refused: %s\n", error.c_str()); return 1; }
 
     bool store_held = store_init();
+    // The work lane. It is a real thread that performs stored steps, so an assignment advances while the process
+    // is alive with nobody sending a message, and a restart resumes whatever was still pending.
+    if (store_held) std::thread(assignment_worker_loop).detach();
 
     std::string bind_error;
     int listener = listen_on(host, port, bind_error);
