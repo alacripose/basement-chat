@@ -162,11 +162,8 @@ async function sendText(text) {
     });
     const data = await readJson(response);
     if (!response.ok) {
-      if (data.error === 'model-key-absent') {
-        systemLine('The server has no model key yet.', data.error, 'refused');
-      } else {
-        systemLine('Refused: ' + (data.detail || data.error || response.status), data.error, 'refused');
-      }
+      // One action, one line. The reason the server gave leads, so a refused send is never a bare code.
+      systemLine('Refused: ' + (data.detail || data.error || response.status), data.error, 'refused');
       return;
     }
     if (data.model) {
@@ -253,8 +250,9 @@ async function boot() {
     modelName = health.model || '';
     stateLine.textContent = 'reading history';
     await soon(history(), 8000, 'history');
-    stateLine.textContent = modelName || 'no model configured';
-    if (!health.key) systemLine('The server has no model key yet.', 'model-key-absent');
+    stateLine.textContent = health.key ? (modelName || 'no model configured') : 'no model key';
+    // A missing key is a state of the header, not a sentence in the log: printing it here would put a second
+    // refusal on the page for the first send, which is the same action it is reporting.
   } catch (error) {
     stateLine.textContent = 'offline: ' + error.message;
     systemLine('Could not reach the server: ' + error.message);

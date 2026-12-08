@@ -31,6 +31,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -55,6 +56,9 @@ static std::string g_web, g_data, g_secret, g_origin, g_address;
 static std::string g_fingerprint = "unavailable", g_blake3 = "unavailable", g_cert_file;
 static bool g_selftest = false;
 static SSL_CTX* g_tls = nullptr;
+// Every POST to the chat endpoint, counted at the door: one submit that produces two requests is visible here
+// whether or not the page shows it, and a refused request still counts because it was still a request.
+static std::atomic<long> g_chats{0};
 
 // ---------------------------------------------------------------- small utilities
 static bool read_file(const std::string& path, std::string& into) {
@@ -576,6 +580,7 @@ static std::string build_upstream_body(const std::vector<std::string>& rows,
 
 static Reply handle_api_chat(const Request& request) {
     Reply reply;
+    g_chats.fetch_add(1);
     std::string text;
     if (!json_field(request.body, "text", text) || trim(text).empty()) {
         reply.status = 400;
@@ -693,7 +698,8 @@ static Reply route(const Request& request) {
         reply.body = std::string("{\"held\":true,\"schema\":\"") + kIdentitySchema +
                      "\",\"transport\":\"openssl-tls\",\"provider\":\"tokenrouter\","
                      "\"model\":\"" + kModel + "\",\"key\":" +
-                     (read_key().empty() ? "false" : "true") + "}";
+                     (read_key().empty() ? "false" : "true") + ",\"chats\":" +
+                     std::to_string(g_chats.load()) + "}";
         return reply;
     }
     if (request.method == "GET" && request.path == "/identity.json") {

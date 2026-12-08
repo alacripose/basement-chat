@@ -294,9 +294,11 @@ const run = async () => {
   const dialogs = [];
   cdp.on("Page.javascriptDialogOpening", async (params) => {
     // Clear asks before discarding the log; a dialog blocks the renderer and the next pointer event hangs.
-    dialogs.push({ type: params.type, message: params.message.slice(0, 80) });
+    // It is answered with "no": the proof measures the button and the question, and must not delete rows
+    // that belong to the owner's history.
+    dialogs.push({ type: params.type, message: params.message.slice(0, 80), decision: "dismissed" });
     try {
-      await cdp.send("Page.handleJavaScriptDialog", { accept: true });
+      await cdp.send("Page.handleJavaScriptDialog", { accept: false });
     } catch {}
   });
 
@@ -407,6 +409,7 @@ const run = async () => {
       return;
     }
     const before = await cdp.evaluate("document.querySelectorAll('.msg.assistant').length");
+    const chatsBefore = await cdp.evaluate("fetch('/health', { cache: 'no-store' }).then((r) => r.json()).then((h) => h.chats)");
     await cdp.evaluate("document.getElementById('text').focus()");
     await cdp.send("Input.insertText", { text: "Reply with the single word held." });
     await cdp.evaluate("document.getElementById('composer').requestSubmit()");
@@ -424,10 +427,17 @@ const run = async () => {
       if (now.busy) busySeen = true;
       if (now.assistant > before || now.system.length) { answer = now; break; }
     }
+    const chatsAfter = await cdp.evaluate("fetch('/health', { cache: 'no-store' }).then((r) => r.json()).then((h) => h.chats)");
+    // The page's own resource timeline is the network capture: one entry per request it actually made.
+    const posts = await cdp.evaluate("performance.getEntriesByType('resource').filter((e) => e.name.endsWith('/api/chat')).length");
+    // The newest line is the one under judgement (a reply or a refusal), so the picture is taken with the log
+    // scrolled to its end rather than wherever the viewport happened to sit.
+    await cdp.evaluate("window.scrollTo(0, document.body.scrollHeight)");
+    await sleep(300);
     const liveShot = path.join(here, "..", "runlogs", "page-chat-live.png");
     const capture = await cdp.send("Page.captureScreenshot", { format: "png" });
     writeFileSync(liveShot, Buffer.from(capture.data, "base64"));
-    report.live = { ...(answer || { timedOut: true }), busySeen, screenshot: liveShot };
+    report.live = { ...(answer || { timedOut: true }), busySeen, posts, chatsBefore, chatsAfter, screenshot: liveShot };
   }
   console.log(JSON.stringify(report, null, 2));
 };
