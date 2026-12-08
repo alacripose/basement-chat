@@ -1,0 +1,22 @@
+[Unit]
+Description=basement-chat (Debian host, OpenSSL) — the working service
+Documentation=file:///srv/basement-chat/server/posix/basement_chat_posix.cpp
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/srv/basement-chat
+Environment=HOME=/root
+ExecStart=/srv/basement-chat/basement-chat-posix --host 0.0.0.0 --port 8443 --web /srv/basement-chat/web --data /srv/basement-chat/data --secret /srv/basement-chat/secret --origin https://basement.local:8443
+Restart=always
+RestartSec=2
+StandardOutput=append:/srv/basement-chat/data/service.log
+StandardError=append:/srv/basement-chat/data/service.log
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

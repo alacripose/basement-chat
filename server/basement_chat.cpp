@@ -1,5 +1,13 @@
 // basement-chat, 2026-12-08.
 //
+// REFERENCE IMPLEMENTATION ONLY. This Windows binary is not the service and must not be described as
+// one. The working service is server/posix/basement_chat_posix.cpp, running on the Debian host under
+// popit-basement-chat.service (owner ruling 2026-12-08, option A: C++ with OpenSSL on that host).
+// This file is kept because it is the reference the port is measured against: every route, refusal code
+// and message the Debian build reproduces came from here, and the certificate identity it exported
+// (sha256 2e267a54…, blake3:12ff23b5…) is the one the Debian build serves unchanged. Its listeners were
+// stopped on 2026-12-08 so nothing on 192.168.0.2:8443 claims the role.
+//
 // The owner's request: "the real world agent chat from earlier for me to chat with deepseek about
 // organizing my basement". The earlier attempt was lost with the temp-directory collision. This is the
 // same surface, built where it can be read: a C/C++ Schannel server, a phone-first PWA, and a proxy that

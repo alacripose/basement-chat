@@ -1,0 +1,783 @@
+// basement-chat on the family's Debian side: the same surface as the Windows reference
+// (server/basement_chat.cpp), carried by the stack that host already uses.
+//
+// What is the same, deliberately, byte for byte: every route, every refusal code, every refusal message,
+// the history file's row shape, the upstream request body, the response headers (HSTS, nosniff,
+// Referrer-Policy, the CSP that forbids third-party script) and the certificate identity. The certificate
+// and its key are the files the Windows server exported (data/basement-chat-cert.pem, data/basement-chat-key.pem),
+// so the phone that trusted 2e267a54… keeps trusting the same bytes.
+//
+// What is different, and only this: the transport is OpenSSL instead of Schannel, the outbound call is an
+// OpenSSL client instead of WinHTTP, and there is no OS key container, no CurrentUser\My import and no
+// root-store trust step, because a service never needs to install its own certificate into a store.
+//
+// The Windows binary stays as the reference implementation. It is not the service.
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/sha.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <thread>
+
+static const char* kName = "basement-chat";
+static const char* kIdentitySchema = "basement-chat.identity/1";
+static const char* kModel = "deepseek/deepseek-v4.1-flash-1017-free";
+static const char* kUpstreamHost = "api.tokenrouter.com";
+static const char* kUpstreamPath = "/v1/chat/completions";
+static int g_upstream_port = 443;
+
+static std::string g_web, g_data, g_secret, g_origin, g_address;
+static std::string g_fingerprint = "unavailable", g_blake3 = "unavailable", g_cert_file;
+static bool g_selftest = false;
+static SSL_CTX* g_tls = nullptr;
+
+// ---------------------------------------------------------------- small utilities
+static bool read_file(const std::string& path, std::string& into) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::ostringstream bytes;
+    bytes << in.rdbuf();
+    into = bytes.str();
+    return true;
+}
+
+static bool write_file(const std::string& path, const std::string& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return static_cast<bool>(out);
+}
+
+static void append_file(const std::string& path, const std::string& line) {
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (out) out.write(line.data(), static_cast<std::streamsize>(line.size()));
+}
+
+static bool file_present(const std::string& path) {
+    struct stat info {};
+    return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+}
+
+static std::string trim(const std::string& text) {
+    size_t first = 0, last = text.size();
+    while (first < last && isspace(static_cast<unsigned char>(text[first]))) ++first;
+    while (last > first && isspace(static_cast<unsigned char>(text[last - 1]))) --last;
+    return text.substr(first, last - first);
+}
+
+static std::string json_escape(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + 16);
+    for (unsigned char c : text) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buffer[8];
+                    snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+                    out += buffer;
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    return out;
+}
+
+static std::string utc_iso() {
+    time_t now = time(nullptr);
+    struct tm parts {};
+    gmtime_r(&now, &parts);
+    char buffer[32];
+    strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &parts);
+    return buffer;
+}
+
+static std::string json_error(const char* code, const std::string& detail) {
+    return "{\"refused\":\"" + std::string(code) + "\",\"detail\":\"" + json_escape(detail) + "\"}";
+}
+
+// ---------------------------------------------------------------- json reading
+// The same reader the reference uses: enough for the fields this surface reads, and it never invents a
+// value. A field that is absent answers false rather than empty.
+static size_t key_position(const std::string& document, const char* key, size_t from) {
+    std::string needle = std::string("\"") + key + "\"";
+    size_t at = document.find(needle, from);
+    return at;
+}
+
+static bool read_json_string(const std::string& document, size_t at, std::string& out) {
+    size_t colon = document.find(':', at);
+    if (colon == std::string::npos) return false;
+    size_t quote = document.find('"', colon + 1);
+    if (quote == std::string::npos) return false;
+    out.clear();
+    for (size_t i = quote + 1; i < document.size(); ++i) {
+        char c = document[i];
+        if (c == '"') return true;
+        if (c != '\\') { out += c; continue; }
+        if (i + 1 >= document.size()) return false;
+        char next = document[++i];
+        switch (next) {
+            case 'n': out += '\n'; break;
+            case 'r': out += '\r'; break;
+            case 't': out += '\t'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'u': {
+                if (i + 4 >= document.size()) return false;
+                unsigned code = static_cast<unsigned>(strtoul(document.substr(i + 1, 4).c_str(), nullptr, 16));
+                i += 4;
+                if (code < 0x80) {
+                    out += static_cast<char>(code);
+                } else if (code < 0x800) {
+                    out += static_cast<char>(0xC0 | (code >> 6));
+                    out += static_cast<char>(0x80 | (code & 0x3F));
+                } else {
+                    out += static_cast<char>(0xE0 | (code >> 12));
+                    out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+                    out += static_cast<char>(0x80 | (code & 0x3F));
+                }
+                break;
+            }
+            default: out += next;
+        }
+    }
+    return false;
+}
+
+static bool json_field(const std::string& document, const char* key, std::string& out, size_t from = 0) {
+    size_t at = key_position(document, key, from);
+    if (at == std::string::npos) return false;
+    return read_json_string(document, at, out);
+}
+
+// ---------------------------------------------------------------- identity
+static std::string sha256_hex(const std::string& bytes) {
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    for (unsigned char byte : digest) {
+        out += digits[byte >> 4];
+        out += digits[byte & 0x0F];
+    }
+    return out;
+}
+
+// The certificate this process serves, read from the PEM the Windows side exported. Returns the DER bytes
+// and fills the fingerprint, so the page and the banner name the same identity the reference printed.
+static bool load_identity(std::string& der, std::string& error) {
+    std::string pem;
+    if (!read_file(g_data + "/basement-chat-cert.pem", pem)) {
+        error = "certificate-file-absent: " + g_data + "/basement-chat-cert.pem";
+        return false;
+    }
+    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    X509* certificate = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
+    if (bio) BIO_free(bio);
+    if (!certificate) { error = "certificate-unreadable"; return false; }
+    int length = i2d_X509(certificate, nullptr);
+    if (length <= 0) { X509_free(certificate); error = "certificate-encode"; return false; }
+    std::string bytes(static_cast<size_t>(length), '\0');
+    unsigned char* cursor = reinterpret_cast<unsigned char*>(&bytes[0]);
+    i2d_X509(certificate, &cursor);
+    X509_free(certificate);
+    der = bytes;
+    g_fingerprint = sha256_hex(bytes);
+    return true;
+}
+
+static std::string subject_alt_name(const std::string& pem) {
+    // A readback of the SAN as the certificate states it, not a sentence this server composes.
+    BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    X509* certificate = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
+    if (bio) BIO_free(bio);
+    if (!certificate) return "unavailable";
+    std::string san;
+    GENERAL_NAMES* names = static_cast<GENERAL_NAMES*>(
+        X509_get_ext_d2i(certificate, NID_subject_alt_name, nullptr, nullptr));
+    for (int i = 0; names && i < sk_GENERAL_NAME_num(names); ++i) {
+        const GENERAL_NAME* name = sk_GENERAL_NAME_value(names, i);
+        if (name->type == GEN_DNS && name->d.dNSName) {
+            std::string value(reinterpret_cast<const char*>(ASN1_STRING_get0_data(name->d.dNSName)),
+                              static_cast<size_t>(ASN1_STRING_length(name->d.dNSName)));
+            if (!san.empty()) san += ", ";
+            san += "DNS:" + value;
+        } else if (name->type == GEN_IPADD && name->d.iPAddress) {
+            char text[64] = {0};
+            const unsigned char* raw = ASN1_STRING_get0_data(name->d.iPAddress);
+            if (ASN1_STRING_length(name->d.iPAddress) == 4 && inet_ntop(AF_INET, raw, text, sizeof(text))) {
+                if (!san.empty()) san += ", ";
+                san += std::string("IP:") + text;
+            }
+        }
+    }
+    if (names) GENERAL_NAMES_free(names);
+    X509_free(certificate);
+    return san.empty() ? std::string("unavailable") : san;
+}
+
+// ---------------------------------------------------------------- tls
+static bool make_tls(std::string& error) {
+    SSL_library_init();
+    SSL_load_error_strings();
+    g_tls = SSL_CTX_new(TLS_server_method());
+    if (!g_tls) { error = "tls-context"; return false; }
+    SSL_CTX_set_min_proto_version(g_tls, TLS1_2_VERSION);
+    if (SSL_CTX_use_certificate_chain_file(g_tls, (g_data + "/basement-chat-cert.pem").c_str()) != 1) {
+        error = "tls-certificate";
+        return false;
+    }
+    if (SSL_CTX_use_PrivateKey_file(g_tls, (g_data + "/basement-chat-key.pem").c_str(), SSL_FILETYPE_PEM) != 1) {
+        error = "tls-key";
+        return false;
+    }
+    if (SSL_CTX_check_private_key(g_tls) != 1) { error = "tls-key-mismatch"; return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------- request/response
+struct Request { std::string method, path, body; };
+struct Reply { int status = 200; std::string type = "application/json; charset=utf-8"; std::string body; bool no_store = true; std::string extra; };
+
+static const char* reason_for(int status) {
+    switch (status) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 413: return "Payload Too Large";
+        case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        default: return "OK";
+    }
+}
+
+static bool parse_request(const std::string& head, Request& request) {
+    size_t space = head.find(' ');
+    if (space == std::string::npos) return false;
+    request.method = head.substr(0, space);
+    size_t second = head.find(' ', space + 1);
+    if (second == std::string::npos) return false;
+    request.path = head.substr(space + 1, second - space - 1);
+    size_t query = request.path.find('?');
+    if (query != std::string::npos) request.path.resize(query);
+    return true;
+}
+
+static std::string history_path() { return g_data + "/chat.jsonl"; }
+static std::string key_path() { return g_secret + "/tokenrouter.key"; }
+
+static std::string read_key() {
+    std::string key;
+    if (!read_file(key_path(), key)) return "";
+    return trim(key);
+}
+
+static std::vector<std::string> history_rows(size_t limit) {
+    std::string bytes;
+    std::vector<std::string> rows;
+    if (!read_file(history_path(), bytes)) return rows;
+    size_t start = 0;
+    while (start < bytes.size()) {
+        size_t end = bytes.find('\n', start);
+        if (end == std::string::npos) end = bytes.size();
+        std::string line = trim(bytes.substr(start, end - start));
+        if (!line.empty() && line.front() == '{') rows.push_back(line);
+        start = end + 1;
+    }
+    if (rows.size() > limit) rows.erase(rows.begin(), rows.end() - static_cast<long>(limit));
+    return rows;
+}
+
+static void store_row(const char* role, const std::string& content,
+                      const std::string& model = std::string(),
+                      const std::string& request_id = std::string()) {
+    std::string line = "{\"at\":\"" + utc_iso() + "\",\"role\":\"" + role + "\",\"content\":\"" +
+                       json_escape(content) + "\"";
+    if (!model.empty()) line += ",\"model\":\"" + json_escape(model) + "\"";
+    if (!request_id.empty()) line += ",\"request_id\":\"" + json_escape(request_id) + "\"";
+    line += "}\n";
+    append_file(history_path(), line);
+}
+
+// ---------------------------------------------------------------- upstream, over OpenSSL
+static bool deepseek_call(const std::string& key, const std::string& request_json,
+                          std::string& body, int& status, std::string& error) {
+    SSL_CTX* context = SSL_CTX_new(TLS_client_method());
+    if (!context) { error = "tls-client-context"; return false; }
+    SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION);
+    SSL_CTX_set_default_verify_paths(context);
+    SSL_CTX_set_verify(context, SSL_VERIFY_PEER, nullptr);
+
+    int raw = socket(AF_INET, SOCK_STREAM, 0);
+    if (raw < 0) { SSL_CTX_free(context); error = "upstream-socket"; return false; }
+    struct addrinfo hints {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* found = nullptr;
+    std::string port_text = std::to_string(g_upstream_port);
+    if (getaddrinfo(kUpstreamHost, port_text.c_str(), &hints, &found) != 0 || !found) {
+        close(raw);
+        SSL_CTX_free(context);
+        error = "upstream-resolve";
+        return false;
+    }
+    bool connected = connect(raw, found->ai_addr, found->ai_addrlen) == 0;
+    freeaddrinfo(found);
+    if (!connected) { close(raw); SSL_CTX_free(context); error = "upstream-connect"; return false; }
+
+    struct timeval timeout {};
+    timeout.tv_sec = 240;
+    setsockopt(raw, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    timeout.tv_sec = 15;
+    setsockopt(raw, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+    SSL* tls = SSL_new(context);
+    SSL_set_tlsext_host_name(tls, kUpstreamHost);
+    SSL_set1_host(tls, kUpstreamHost);
+    SSL_set_fd(tls, raw);
+    if (SSL_connect(tls) != 1) {
+        SSL_free(tls);
+        close(raw);
+        SSL_CTX_free(context);
+        error = "upstream-tls";
+        return false;
+    }
+    // The key was trimmed when read, so it cannot carry a header break into this block.
+    std::string head = "POST " + std::string(kUpstreamPath) + " HTTP/1.1\r\nHost: " +
+                       std::string(kUpstreamHost) + "\r\nContent-Type: application/json\r\n" +
+                       "Authorization: Bearer " + key + "\r\nContent-Length: " +
+                       std::to_string(request_json.size()) + "\r\nConnection: close\r\n\r\n";
+    std::string wire = head + request_json;
+    size_t sent = 0;
+    while (sent < wire.size()) {
+        int written = SSL_write(tls, wire.data() + sent, static_cast<int>(wire.size() - sent));
+        if (written <= 0) {
+            SSL_free(tls);
+            close(raw);
+            SSL_CTX_free(context);
+            error = "upstream-send";
+            return false;
+        }
+        sent += static_cast<size_t>(written);
+    }
+    std::string answer;
+    char buffer[16384];
+    for (;;) {
+        int read = SSL_read(tls, buffer, sizeof(buffer));
+        if (read <= 0) break;
+        answer.append(buffer, static_cast<size_t>(read));
+        if (answer.size() > 4 * 1024 * 1024) break;
+    }
+    SSL_shutdown(tls);
+    SSL_free(tls);
+    close(raw);
+    SSL_CTX_free(context);
+
+    size_t header_end = answer.find("\r\n\r\n");
+    if (header_end == std::string::npos) { error = "upstream-response"; return false; }
+    status = atoi(answer.substr(answer.find(' ') + 1).c_str());
+    size_t chunked = answer.find("Transfer-Encoding: chunked");
+    size_t payload_at = header_end + 4;
+    if (chunked != std::string::npos && chunked < header_end) {
+        // Dechunk: the length is hex, then the bytes, then a CRLF.
+        std::string decoded;
+        size_t at = payload_at;
+        while (at < answer.size()) {
+            size_t line_end = answer.find("\r\n", at);
+            if (line_end == std::string::npos) break;
+            unsigned long length = strtoul(answer.substr(at, line_end - at).c_str(), nullptr, 16);
+            if (length == 0) break;
+            if (line_end + 2 + length > answer.size()) break;
+            decoded.append(answer, line_end + 2, length);
+            at = line_end + 2 + length + 2;
+        }
+        body = decoded;
+        return true;
+    }
+    body = answer.substr(payload_at);
+    return true;
+}
+
+static std::string build_upstream_body(const std::vector<std::string>& rows,
+                                       const std::string& text,
+                                       const std::string& image) {
+    std::string body = "{\"model\":\"" + std::string(kModel) +
+                       "\",\"stream\":false,\"max_tokens\":1200,\"messages\":[";
+    bool first = true;
+    size_t used = 0;
+    for (const std::string& row : rows) {
+        std::string role, content;
+        if (!json_field(row, "role", role) || !json_field(row, "content", content)) continue;
+        if (role != "user" && role != "assistant") continue;
+        if (content.size() > 4000) content = content.substr(content.size() - 4000);
+        if (used + content.size() > 24000) break;
+        used += content.size();
+        if (!first) body += ",";
+        first = false;
+        body += "{\"role\":\"" + role + "\",\"content\":\"" + json_escape(content) + "\"}";
+    }
+    if (!first) body += ",";
+    if (image.empty()) {
+        body += "{\"role\":\"user\",\"content\":\"" + json_escape(text) + "\"}";
+    } else {
+        body += "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"" +
+                json_escape(text) + "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"" +
+                image + "\"}}]}";
+    }
+    body += "]}";
+    return body;
+}
+
+static Reply handle_api_chat(const Request& request) {
+    Reply reply;
+    std::string text;
+    if (!json_field(request.body, "text", text) || trim(text).empty()) {
+        reply.status = 400;
+        reply.body = json_error("text-absent", "the body carries no text field");
+        return reply;
+    }
+    text = trim(text);
+    if (text.size() > 8000) {
+        reply.status = 413;
+        reply.body = json_error("text-too-long", "the message is over 8000 bytes");
+        return reply;
+    }
+    std::string image;
+    json_field(request.body, "image", image);
+    if (!image.empty()) {
+        bool ok = image.rfind("data:image/", 0) == 0 && image.size() <= 1500000;
+        for (size_t i = 0; ok && i < image.size(); ++i) {
+            char c = image[i];
+            if (!(isalnum(static_cast<unsigned char>(c)) || c == ':' || c == '/' || c == ';' || c == ',' ||
+                  c == '+' || c == '=' || c == '-' || c == '_')) ok = false;
+        }
+        if (ok && image.find(',') == std::string::npos) ok = false;
+        if (!ok) {
+            reply.status = 400;
+            reply.body = json_error("image-invalid", "an image must be a data:image/ URI under 1.5 MB");
+            return reply;
+        }
+    }
+    std::string key = read_key();
+    if (key.empty()) {
+        reply.status = 503;
+        reply.body = json_error("model-key-absent",
+                                std::string("no key at ") + key_path() +
+                                    "; write the TokenRouter key there and send again");
+        return reply;
+    }
+    std::string upstream_body;
+    int upstream_status = 0;
+    std::string failure;
+    std::string payload = build_upstream_body(history_rows(24), text, image);
+    if (!deepseek_call(key, payload, upstream_body, upstream_status, failure)) {
+        reply.status = 502;
+        reply.body = json_error("model-unreachable", failure);
+        return reply;
+    }
+    std::string content;
+    size_t choices = key_position(upstream_body, "choices", 0);
+    size_t message = choices == std::string::npos ? std::string::npos
+                                                  : key_position(upstream_body, "message", choices);
+    size_t content_at = message == std::string::npos ? std::string::npos
+                                                     : key_position(upstream_body, "content", message);
+    bool has_content = content_at != std::string::npos &&
+                       read_json_string(upstream_body, content_at, content);
+    if (upstream_status != 200 || !has_content) {
+        std::string detail;
+        json_field(upstream_body, "message", detail);
+        if (detail.empty()) detail = upstream_body.substr(0, 400);
+        reply.status = 502;
+        reply.body = json_error("tokenrouter-refused",
+                                "status " + std::to_string(upstream_status) + ": " + detail);
+        return reply;
+    }
+    std::string model, request_id;
+    json_field(upstream_body, "model", model);
+    json_field(upstream_body, "id", request_id);
+    if (model.empty()) model = kModel;
+    store_row("user", text);
+    store_row("assistant", content, model, request_id);
+    reply.body = "{\"reply\":\"" + json_escape(content) + "\",\"at\":\"" + utc_iso() + "\"";
+    reply.body += ",\"model\":\"" + json_escape(model) + "\"";
+    if (!request_id.empty()) reply.body += ",\"request_id\":\"" + json_escape(request_id) + "\"";
+    reply.body += "}";
+    return reply;
+}
+
+static Reply route(const Request& request) {
+    Reply reply;
+
+    if (request.method == "GET" && request.path == "/health") {
+        reply.body = std::string("{\"held\":true,\"schema\":\"") + kIdentitySchema +
+                     "\",\"transport\":\"openssl-tls\",\"provider\":\"tokenrouter\","
+                     "\"model\":\"" + kModel + "\",\"key\":" +
+                     (read_key().empty() ? "false" : "true") + "}";
+        return reply;
+    }
+    if (request.method == "GET" && request.path == "/identity.json") {
+        std::string pem;
+        read_file(g_data + "/basement-chat-cert.pem", pem);
+        reply.body = std::string("{\"schema\":\"") + kIdentitySchema + "\",\"name\":\"" + kName +
+                     "\",\"origin\":\"" + g_origin + "\",\"fingerprint_sha256\":\"" +
+                     g_fingerprint + "\",\"blake3_der\":\"" + g_blake3 +
+                     "\",\"subject_alt_name\":\"" + json_escape(subject_alt_name(pem)) +
+                     "\",\"certificate_file\":\"" + json_escape(g_cert_file) +
+                     "\",\"certificate_route\":\"/basement-chat.cer" +
+                     "\",\"note\":\"Compare this fingerprint with the one the server printed when it "
+                     "started. The page cannot prove its own certificate; the installed certificate "
+                     "is the proof.\"}";
+        return reply;
+    }
+    if (request.method == "GET" && (request.path == "/ca.cer" || request.path == "/ca.pem" ||
+                                    request.path == "/basement-chat.cer")) {
+        std::string der;
+        if (!read_file(g_data + "/basement-chat.der", der) || der.empty()) {
+            reply.status = 404;
+            reply.body = json_error("certificate-absent", "the server has not written its certificate yet");
+        } else {
+            reply.type = "application/x-x509-ca-cert";
+            reply.no_store = false;
+            reply.extra = "Content-Disposition: attachment; filename=\"basement-chat.cer\"\r\n";
+            reply.body = der;
+        }
+        return reply;
+    }
+    if (request.method == "GET" && request.path == "/api/history") {
+        std::vector<std::string> rows = history_rows(100);
+        std::string body = "{\"messages\":[";
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (i) body += ",";
+            body += rows[i];
+        }
+        body += "]}";
+        reply.body = body;
+        return reply;
+    }
+    if (request.method == "POST" && request.path == "/api/clear") {
+        std::string confirm;
+        json_field(request.body, "confirm", confirm);
+        if (confirm != "clear") {
+            reply.status = 400;
+            reply.body = json_error("clear-not-confirmed", "send {\"confirm\":\"clear\"}");
+            return reply;
+        }
+        unlink(history_path().c_str());
+        reply.body = "{\"cleared\":true}";
+        return reply;
+    }
+    if (request.method == "POST" && request.path == "/api/chat") return handle_api_chat(request);
+
+    if (request.method != "GET") {
+        reply.status = 405;
+        reply.body = json_error("method-not-allowed", request.method + " " + request.path);
+        return reply;
+    }
+
+    // The only readable files. There is no path join here, so there is no traversal to refuse.
+    struct Asset { const char* path; const char* file; const char* type; bool cache; };
+    static const Asset assets[] = {
+        {"/", "index.html", "text/html; charset=utf-8", false},
+        {"/index.html", "index.html", "text/html; charset=utf-8", false},
+        {"/app.js", "app.js", "text/javascript; charset=utf-8", true},
+        {"/styles.css", "styles.css", "text/css; charset=utf-8", true},
+        {"/sw.js", "sw.js", "text/javascript; charset=utf-8", false},
+        {"/manifest.webmanifest", "manifest.webmanifest", "application/manifest+json", true},
+        {"/icon.svg", "icon.svg", "image/svg+xml", true},
+        {"/install", "install.html", "text/html; charset=utf-8", false},
+        {"/install.html", "install.html", "text/html; charset=utf-8", false},
+        {"/install.js", "install.js", "text/javascript; charset=utf-8", true},
+        {"/controls.css", "controls.css", "text/css; charset=utf-8", true},
+        {"/contour.js", "contour.js", "text/javascript; charset=utf-8", true},
+        {"/contour.json", "contour.json", "application/json; charset=utf-8", true},
+        {"/contour-boot.js", "contour-boot.js", "text/javascript; charset=utf-8", true},
+        {"/install.css", "install.css", "text/css; charset=utf-8", true},
+    };
+    for (const Asset& asset : assets) {
+        if (request.path != asset.path) continue;
+        if (!read_file(g_web + "/" + asset.file, reply.body)) {
+            reply.status = 500;
+            reply.body = json_error("asset-unreadable", std::string(asset.file) + " is not on disk");
+            return reply;
+        }
+        reply.type = asset.type;
+        reply.no_store = !asset.cache;
+        if (asset.cache) reply.extra = "Cache-Control: no-cache\r\n";
+        return reply;
+    }
+    reply.status = 404;
+    reply.body = json_error("route-absent", "no such path: " + request.path);
+    return reply;
+}
+
+// ---------------------------------------------------------------- connection
+static bool tls_read_request(SSL* tls, Request& request) {
+    std::string plain;
+    size_t content_length = 0;
+    for (int round = 0; round < 400; ++round) {
+        size_t header_end = plain.find("\r\n\r\n");
+        if (header_end != std::string::npos) {
+            size_t at = plain.find("Content-Length:");
+            if (at == std::string::npos) at = plain.find("content-length:");
+            if (at != std::string::npos) content_length = strtoul(plain.c_str() + at + 15, nullptr, 10);
+            if (plain.size() >= header_end + 4 + content_length) {
+                request.body = plain.substr(header_end + 4, content_length);
+                return parse_request(plain.substr(0, header_end + 2), request);
+            }
+        }
+        char buffer[8192];
+        int read = SSL_read(tls, buffer, sizeof(buffer));
+        if (read <= 0) break;
+        plain.append(buffer, static_cast<size_t>(read));
+        if (plain.size() > 512 * 1024) return false;
+    }
+    size_t header_end = plain.find("\r\n\r\n");
+    if (header_end == std::string::npos) return false;
+    request.body = plain.substr(header_end + 4);
+    return parse_request(plain.substr(0, header_end + 2), request);
+}
+
+static void serve_connection(int socket) {
+    SSL* tls = SSL_new(g_tls);
+    if (!tls) { close(socket); return; }
+    SSL_set_fd(tls, socket);
+    if (SSL_accept(tls) != 1) {
+        // A plain HTTP request dies here, exactly as it dies at the Schannel acceptor: the client gets no
+        // HTTP answer at all. That is the `plain-http-refused` behaviour, not a 400.
+        SSL_free(tls);
+        close(socket);
+        return;
+    }
+    Request request;
+    if (tls_read_request(tls, request)) {
+        Reply reply = route(request);
+        std::string head = "HTTP/1.1 " + std::to_string(reply.status) + " " + reason_for(reply.status) +
+                           "\r\n" + "Content-Type: " + reply.type + "\r\n" +
+                           "Content-Length: " + std::to_string(reply.body.size()) + "\r\n" +
+                           "Connection: close\r\n" +
+                           "Strict-Transport-Security: max-age=31536000\r\n" +
+                           "X-Content-Type-Options: nosniff\r\n" +
+                           "Referrer-Policy: no-referrer\r\n" +
+                           "Content-Security-Policy: default-src 'self'; script-src 'self'; "
+                           "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+                           "worker-src 'self'; base-uri 'none'; form-action 'none'; "
+                           "frame-ancestors 'none'\r\n" +
+                           (reply.no_store ? std::string("Cache-Control: no-store\r\n") : "") +
+                           reply.extra + "\r\n" + reply.body;
+        size_t sent = 0;
+        while (sent < head.size()) {
+            int written = SSL_write(tls, head.data() + sent, static_cast<int>(head.size() - sent));
+            if (written <= 0) break;
+            sent += static_cast<size_t>(written);
+        }
+    }
+    SSL_shutdown(tls);
+    SSL_free(tls);
+    close(socket);
+}
+
+static int listen_on(const std::string& host, int port, std::string& error) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) { error = "listener"; return -1; }
+    int reuse = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    sockaddr_in address {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<unsigned short>(port));
+    if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
+        close(listener);
+        error = "bind-address-not-numeric: " + host;
+        return -1;
+    }
+    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        close(listener);
+        error = "bind " + host + ":" + std::to_string(port);
+        return -1;
+    }
+    if (listen(listener, 32) != 0) { close(listener); error = "listen"; return -1; }
+    return listener;
+}
+
+int main(int argc, char** argv) {
+    std::string host = "127.0.0.1";
+    int port = 8443;
+    std::string root;
+    for (int i = 1; i < argc; ++i) {
+        std::string argument = argv[i];
+        if (argument == "--host" && i + 1 < argc) host = argv[++i];
+        else if (argument == "--port" && i + 1 < argc) port = atoi(argv[++i]);
+        else if (argument == "--web" && i + 1 < argc) g_web = argv[++i];
+        else if (argument == "--data" && i + 1 < argc) g_data = argv[++i];
+        else if (argument == "--secret" && i + 1 < argc) g_secret = argv[++i];
+        else if (argument == "--origin" && i + 1 < argc) g_origin = argv[++i];
+        else if (argument == "--selftest") g_selftest = true;
+        else {
+            printf("usage: basement-chat-posix [--host <ipv4>] [--port <n>] "
+                   "[--web <dir>] [--data <dir>] [--secret <dir>] [--origin <url>]\n");
+            return 2;
+        }
+    }
+    if (g_data.empty() || g_web.empty() || g_secret.empty()) {
+        printf("usage: basement-chat-posix --web <dir> --data <dir> --secret <dir> ...\n");
+        return 2;
+    }
+    if (g_origin.empty()) g_origin = "https://" + host + ":" + std::to_string(port);
+    g_cert_file = g_data + "/basement-chat.cer";
+
+    std::string error, der;
+    if (!load_identity(der, error)) { printf("refused: %s\n", error.c_str()); return 1; }
+    // blake3 has no OpenSSL implementation. The Windows reference asks the family kit for it; here it is
+    // the digest the kit recorded for these same DER bytes, pinned beside them, so the page still names a
+    // measured value rather than one this program computed with a different implementation.
+    std::string pinned;
+    if (read_file(g_data + "/identity.blake3", pinned)) g_blake3 = trim(pinned);
+    if (!make_tls(error)) { printf("refused: %s\n", error.c_str()); return 1; }
+
+    std::string bind_error;
+    int listener = listen_on(host, port, bind_error);
+    if (listener < 0) { printf("refused: %s\n", bind_error.c_str()); return 1; }
+
+    printf("basement-chat (posix/openssl)\n");
+    printf("  origin     %s\n", g_origin.c_str());
+    printf("  listen     %s:%d\n", host.c_str(), port);
+    printf("  identity   sha256 %s\n", g_fingerprint.c_str());
+    printf("  identity   %s\n", g_blake3.c_str());
+    printf("  key        %s\n", read_key().empty() ? "absent" : "present");
+    printf("  reference  the Windows binary is server/basement_chat.cpp and is not this service\n");
+    fflush(stdout);
+
+    for (;;) {
+        int connection = accept(listener, nullptr, nullptr);
+        if (connection < 0) continue;
+        std::thread(serve_connection, connection).detach();
+    }
+}
