@@ -114,32 +114,30 @@ async function boot(client) {
   return state;
 }
 
-async function main() {
-  const page = await target();
-  const client = new CDP(page.webSocketDebuggerUrl);
-  await client.ready;
-  await client.send('Page.enable');
-  await client.send('Runtime.enable');
-
-  const result = { url, engine: 'chromium', mode, steps: [], problems: [] };
-  const step = (name, value) => { result.steps.push({ step: name, value }); return value; };
-
-  if (mode === 'recovery') {
-    // Restart with an orphan: copy the live data, add a turn that is running for the third time, start the
-    // given binary on the copy, and require recovery to close it as turn-interrupted with its reason and its
-    // attempt count. The copy is removed; the live store is not touched.
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-    const dir = '/srv/basement-chat/probes/recovery-' + process.pid;
-    const bin = process.env.BASEMENT_BINARY || '/srv/basement-chat/basement-chat-posix';
-    const sql = (q) => execFileSync('/usr/bin/sqlite3', [dir + '/chat.db', q], { encoding: 'utf8' }).trim();
+// Restart with an orphan, on a copy: a running turn with attempts 3 must close as turn-interrupted with its
+// reason, its attempt count and its history kept. The copy comes from SQLite's own backup; the live store is
+// not touched. The child and the copy are removed whatever happens.
+async function recoveryCase(result, step) {
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  const dir = '/srv/basement-chat/probes/recovery-' + process.pid;
+  const bin = process.env.BASEMENT_BINARY || '/srv/basement-chat/basement-chat-posix';
+  const at = new Date().toISOString();
+  let child = null;
+  try {
     execFileSync('rm', ['-rf', dir]);
-    execFileSync('cp', ['-a', '/srv/basement-chat/data', dir]);
-    const at = new Date().toISOString();
+    execFileSync('mkdir', ['-p', dir]);
+    execFileSync('cp', ['-a', '/srv/basement-chat/data/.', dir + '/']);
+    for (const name of ['chat.db', 'chat.db-wal', 'chat.db-shm']) {
+      try { fs.unlinkSync(dir + '/' + name); } catch (error) { /* no such file */ }
+    }
+    execFileSync('/usr/bin/sqlite3',
+      ['/srv/basement-chat/data/chat.db', ".backup '" + dir + "/chat.db'"]);
+    const sql = (q) => execFileSync('/usr/bin/sqlite3', [dir + '/chat.db', q], { encoding: 'utf8' }).trim();
     sql("INSERT OR REPLACE INTO turns(id,state,text,created_at,updated_at,attempts,phase) " +
         "VALUES('t-probe-recovery','running','probe','" + at + "','" + at + "',3,'model');");
     step('fixture', { id: 't-probe-recovery', state: 'running', attempts: 3, at: at });
     step('binary', bin);
-    const child = spawn(bin, ['--host', '127.0.0.1', '--port', '8455', '--web', '/srv/basement-chat/web',
+    child = spawn(bin, ['--host', '127.0.0.1', '--port', '8455', '--web', '/srv/basement-chat/web',
       '--data', dir, '--secret', '/srv/basement-chat/secret', '--origin', 'https://127.0.0.1:8455'],
       { stdio: ['ignore', 'pipe', 'pipe'] });
     let log = '';
@@ -152,24 +150,45 @@ async function main() {
     }
     step('service_up', up);
     step('recovery_log', log.split('\n').filter((l) => l.indexOf('recovery:') === 0).slice(-4));
-    const row = sql("select state,code,error,attempts from turns where id='t-probe-recovery';");
+    const row = sql("select state,code,error,attempts,text,created_at from turns where id='t-probe-recovery';");
     step('row', row);
-    try { child.kill('SIGTERM'); } catch (error) { /* already gone */ }
-    await sleep(300);
-    execFileSync('rm', ['-rf', dir]);
     const parts = row.split('|');
-    const closedRow = { state: parts[0], code: parts[1], reason: !!parts[2], attempts: Number(parts[3]) };
+    const closedRow = { state: parts[0], code: parts[1], reason: !!parts[2], attempts: Number(parts[3]),
+                         text: parts[4], created_at: parts[5] };
     step('closed', closedRow);
     if (!up) result.problems.push('the recovery service did not answer /health');
     if (closedRow.state !== 'failed') result.problems.push('the orphan turn is still ' + closedRow.state);
     if (closedRow.code !== 'turn-interrupted') result.problems.push('the orphan code is ' + closedRow.code);
     if (!closedRow.reason) result.problems.push('the closed row has no reason');
     if (closedRow.attempts !== 3) result.problems.push('the attempt count changed to ' + closedRow.attempts);
-    result.summary = { mode: mode, recovery: closedRow, service_up: up };
+    if (closedRow.text !== 'probe') result.problems.push('the row text changed to ' + closedRow.text);
+    if (closedRow.created_at !== at) result.problems.push('the row created_at changed to ' + closedRow.created_at);
+  } finally {
+    if (child && child.exitCode === null) {
+      try { child.kill('SIGTERM'); } catch (error) { /* already gone */ }
+      await Promise.race([new Promise((resolve) => child.once('exit', resolve)), sleep(3000)]);
+    }
+    try { execFileSync('rm', ['-rf', dir]); } catch (error) { /* nothing to remove */ }
+  }
+}
+
+async function main() {
+  const result = { url, engine: 'chromium', mode, steps: [], problems: [] };
+  const step = (name, value) => { result.steps.push({ step: name, value }); return value; };
+
+  if (mode === 'state' || mode === 'recovery') await recoveryCase(result, step);
+  if (mode === 'recovery') {
+    result.summary = { mode: mode, recovery: result.steps.find((s) => s.step === 'closed').value };
     fs.writeFileSync(outFile, JSON.stringify(result, null, 2));
     console.log(JSON.stringify(result.summary));
     process.exit(result.problems.length === 0 ? 0 : 1);
   }
+
+  const page = await target();
+  const client = new CDP(page.webSocketDebuggerUrl);
+  await client.ready;
+  await client.send('Page.enable');
+  await client.send('Runtime.enable');
 
   await client.send('Page.navigate', { url });
   const bootState = await boot(client);
@@ -191,7 +210,8 @@ async function main() {
     if (words[2] !== 'generating') result.problems.push('a fresh model row was not reported as generating: ' + words[2]);
     if (words.some((w) => /state unknown/.test(w))) result.problems.push('a state word still claims unknown');
     if (/state unknown/.test(bootState)) result.problems.push('the boot state still claims unknown');
-    result.summary = { mode, words: words, boot_never_unknown: !/state unknown/.test(bootState) };
+    result.summary = { mode, words: words, boot_never_unknown: !/state unknown/.test(bootState),
+                       recovery: result.steps.find((s) => s.step === 'closed').value };
     fs.writeFileSync(outFile, JSON.stringify(result, null, 2));
     console.log(JSON.stringify(result.summary));
     process.exit(result.problems.length === 0 ? 0 : 1);
