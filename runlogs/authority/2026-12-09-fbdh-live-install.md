@@ -62,3 +62,19 @@ outside this API." The project's deploy scripts are run on the host as root
 - Stored row: `col-a98a71bde904|desk|basement-chat-deepseek|desk|NULL|bridge|...`.
 - `owner_auth_rows=0`, `coordinated_user_rows=0`, `collab_turns=1` (the one older row),
   `signin_session_rows=1`.
+
+## Driver test.run (task-1349)
+
+`test.run` as user `alacrity`, TLS true, exit 0, 2026-12-09T04:22:13Z: page 200; pins sha256
+`813661718d30e69f64aa6c12f6426d4c09883f01e5daaa6672c15a32ddf748a6`; binary sha256
+`24a03c98f428966b2c1cd7ff721848bfecc754a6508e56c02579f99dfd41d25b`; MainPID 1230344, start
+`2026-12-09T04:10:02Z`; no-session chat 401.
+
+## Exact privileged commands
+
+- Stage: `wsl.exe -d Debian -u root -- sh -c "cd /root; ssh -o BatchMode=yes -i m0/id_ed25519
+  root@192.168.0.15 'sh /srv/basement-chat/incoming/2026-12-09-fbdh-live-install.sh stage'"`.
+  User root; exit 0; `build_exit=0`.
+- Install: the same carrier with `install`. User root; `stop_exit=0 install_exit=0 start_exit=0`;
+  the unit started process 1230122 at 04:09:16. The code-rotation restart started process 1230344
+  at 04:10:02.
