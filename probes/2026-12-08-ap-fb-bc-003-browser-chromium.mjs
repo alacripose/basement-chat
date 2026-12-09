@@ -5,11 +5,14 @@
 //   audio   no gesture: first turn must report "blocked"; then mute via #sound: second turn must report "off";
 //           then unmute and click: a chime must play
 //   pwa     manifest, service worker control, and an offline reload of the shell (no model turn)
+//   state   the state-line fixtures: stale row, open call, fresh row, and boot never "unknown"
+//   recovery  restart on a copy that holds a running turn with attempts 3; it must close as turn-interrupted
 //   full    load, click, send, follow (default)
 //
 // Firefox was tried first and refused the served certificate (CA:TRUE used as a server certificate).
 // That attempt is recorded in browser-firefox.json.
 import fs from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
 
 const [url, prompt, outFile, modeArg] = process.argv.slice(2);
 if (!url || !outFile) {
@@ -120,6 +123,53 @@ async function main() {
 
   const result = { url, engine: 'chromium', mode, steps: [], problems: [] };
   const step = (name, value) => { result.steps.push({ step: name, value }); return value; };
+
+  if (mode === 'recovery') {
+    // Restart with an orphan: copy the live data, add a turn that is running for the third time, start the
+    // given binary on the copy, and require recovery to close it as turn-interrupted with its reason and its
+    // attempt count. The copy is removed; the live store is not touched.
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    const dir = '/srv/basement-chat/probes/recovery-' + process.pid;
+    const bin = process.env.BASEMENT_BINARY || '/srv/basement-chat/basement-chat-posix';
+    const sql = (q) => execFileSync('/usr/bin/sqlite3', [dir + '/chat.db', q], { encoding: 'utf8' }).trim();
+    execFileSync('rm', ['-rf', dir]);
+    execFileSync('cp', ['-a', '/srv/basement-chat/data', dir]);
+    const at = new Date().toISOString();
+    sql("INSERT OR REPLACE INTO turns(id,state,text,created_at,updated_at,attempts,phase) " +
+        "VALUES('t-probe-recovery','running','probe','" + at + "','" + at + "',3,'model');");
+    step('fixture', { id: 't-probe-recovery', state: 'running', attempts: 3, at: at });
+    step('binary', bin);
+    const child = spawn(bin, ['--host', '127.0.0.1', '--port', '8455', '--web', '/srv/basement-chat/web',
+      '--data', dir, '--secret', '/srv/basement-chat/secret', '--origin', 'https://127.0.0.1:8455'],
+      { stdio: ['ignore', 'pipe', 'pipe'] });
+    let log = '';
+    child.stdout.on('data', (b) => { log += b; });
+    child.stderr.on('data', (b) => { log += b; });
+    let up = false;
+    for (let i = 0; i < 40 && !up; i++) {
+      await sleep(250);
+      try { up = (await fetch('https://127.0.0.1:8455/health')).ok; } catch (error) { /* not up yet */ }
+    }
+    step('service_up', up);
+    step('recovery_log', log.split('\n').filter((l) => l.indexOf('recovery:') === 0).slice(-4));
+    const row = sql("select state,code,error,attempts from turns where id='t-probe-recovery';");
+    step('row', row);
+    try { child.kill('SIGTERM'); } catch (error) { /* already gone */ }
+    await sleep(300);
+    execFileSync('rm', ['-rf', dir]);
+    const parts = row.split('|');
+    const closedRow = { state: parts[0], code: parts[1], reason: !!parts[2], attempts: Number(parts[3]) };
+    step('closed', closedRow);
+    if (!up) result.problems.push('the recovery service did not answer /health');
+    if (closedRow.state !== 'failed') result.problems.push('the orphan turn is still ' + closedRow.state);
+    if (closedRow.code !== 'turn-interrupted') result.problems.push('the orphan code is ' + closedRow.code);
+    if (!closedRow.reason) result.problems.push('the closed row has no reason');
+    if (closedRow.attempts !== 3) result.problems.push('the attempt count changed to ' + closedRow.attempts);
+    result.summary = { mode: mode, recovery: closedRow, service_up: up };
+    fs.writeFileSync(outFile, JSON.stringify(result, null, 2));
+    console.log(JSON.stringify(result.summary));
+    process.exit(result.problems.length === 0 ? 0 : 1);
+  }
 
   await client.send('Page.navigate', { url });
   const bootState = await boot(client);

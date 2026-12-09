@@ -2224,6 +2224,40 @@ static std::string turn_runtime_json() {
 
 static void turn_body(const std::string& id);
 
+// A turn that cannot be retried is closed here, with its reason and its attempt count. The write is checked:
+// a silent SQLITE_BUSY is how one orphan stayed running through two restarts (measured 2026-12-09), and the
+// page then read that row as the session's state.
+static bool turn_close_interrupted(const std::string& id, int attempts, const char* why) {
+    sqlite3* db = db_open();
+    if (!db) {
+        std::fprintf(stderr, "recovery: turn %s cannot be closed: store open failed\n", id.c_str());
+        return false;
+    }
+    bool closed = false;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE turns SET state = 'failed', error = ?, code = 'turn-interrupted',"
+                               " attempts = ?, updated_at = ? WHERE id = ? AND state = 'running'",
+                           -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, why, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(q, 2, attempts);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, id.c_str(), -1, SQLITE_TRANSIENT);
+        const int rc = sqlite3_step(q);
+        const int changed = sqlite3_changes(db);
+        closed = rc == SQLITE_DONE && changed == 1;
+        std::fprintf(stderr, "recovery: turn %s attempts=%d close=%s rc=%d changes=%d err=%s\n",
+                     id.c_str(), attempts, closed ? "closed" : "NOT-closed", rc, changed,
+                     sqlite3_errmsg(db));
+        sqlite3_finalize(q);
+    } else {
+        std::fprintf(stderr, "recovery: turn %s close prepare failed: %s\n", id.c_str(),
+                     sqlite3_errmsg(db));
+    }
+    sqlite3_close(db);
+    return closed;
+}
+
 // A restart must not swallow work (Art. 4.5). Every turn still marked running when this process starts was
 // interrupted mid-answer, so it is re-run here: its words are stored, its acts are in the history as tool rows,
 // and the model continues from what it had already done instead of being asked about it again.
@@ -2246,6 +2280,7 @@ static void turn_resume_all() {
         sqlite3_close(db);
     }
     std::vector<std::string> ids;
+    std::vector<std::pair<std::string, int>> to_close;
     sqlite3* db = db_open();
     if (!db) return;
     sqlite3_stmt* q = nullptr;
@@ -2254,11 +2289,13 @@ static void turn_resume_all() {
         while (sqlite3_step(q) == SQLITE_ROW) {
             const std::string id = column_text(q, 0);
             const int attempts = sqlite3_column_int(q, 1);
+            std::fprintf(stderr, "recovery: running turn %s attempts=%d\n", id.c_str(), attempts);
             if (attempts >= 3) {
-                turn_write(id, "failed", "", "",
-                           "the harness restarted three times while this turn was running, so it is not retried "
-                           "again; the words and the acts are still in the store",
-                           "turn-interrupted", "", attempts);
+                // The read statement holds a lock until this connection closes. A write from a second
+                // connection in the same process then fails with SQLITE_BUSY (measured 2026-12-09: rc=5,
+                // changes=0, "database is locked"), which is how the orphan survived every restart. Collect
+                // the rows now and close them after the reader is gone.
+                to_close.emplace_back(id, attempts);
             } else {
                 ids.push_back(id);
             }
@@ -2266,6 +2303,13 @@ static void turn_resume_all() {
         sqlite3_finalize(q);
     }
     sqlite3_close(db);
+    for (const auto& entry : to_close) {
+        turn_close_interrupted(
+            entry.first, entry.second,
+            "the harness restarted three times while this turn was running, so it is not retried "
+            "again; the words and the acts are still in the store");
+    }
+    std::fprintf(stderr, "recovery: %zu turn(s) to close, %zu to re-run\n", to_close.size(), ids.size());
     for (const std::string& id : ids) std::thread(turn_body, id).detach();
 }
 
@@ -2635,7 +2679,10 @@ static void turn_body(const std::string& turn_id) {
         return;
     }
     TurnRow turn;
-    if (!turn_load(turn_id, turn) || turn.state != "running") return;
+    if (!turn_load(turn_id, turn) || turn.state != "running") {
+        std::fprintf(stderr, "turn %s is not running when its body starts\n", turn_id.c_str());
+        return;
+    }
     const std::string text = turn.text, image = turn.image;
     const int attempts = turn_attempt(turn_id);
     turn_write(turn_id, "running", turn.partial, "", "", "", turn.model, attempts);
