@@ -13,6 +13,8 @@ const attachment = document.getElementById('attachment');
 const attachmentImg = document.getElementById('attachment-img');
 const attachmentDrop = document.getElementById('attachment-drop');
 const soundButton = document.getElementById('sound');
+const accountButton = document.getElementById('account');
+const signoutButton = document.getElementById('signout');
 
 let busy = false;
 // The turn this page is following. While it is running, a new message is a steering instruction for this turn,
@@ -345,13 +347,16 @@ function downscale(file) {
       const img = new Image();
       img.onerror = function () { reject(new Error('could not decode the picture')); };
       img.onload = function () {
-        const limit = 1280;
+        // The model route answers a small picture in seconds and a 300 KB one in minutes, and
+        // sometimes with nothing at all. 1024 px at 0.75 stays legible for labels and keeps the
+        // whole request near 350 KB, which is the band the 2026-12-08 13:27 turn answered from.
+        const limit = 1024;
         const scale = Math.min(1, limit / Math.max(img.width, img.height));
         const canvas = document.createElement('canvas');
         canvas.width = Math.round(img.width * scale);
         canvas.height = Math.round(img.height * scale);
         canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL('image/jpeg', 0.82));
+        resolve(canvas.toDataURL('image/jpeg', 0.75));
       };
       img.src = String(reader.result);
     };
@@ -371,71 +376,16 @@ async function identity() {
   return data;
 }
 
-let signInShown = false;
-
-// The chat is the owner's desk, not a public post. A browser that has not signed in gets no history and no
-// write path; it gets one card that asks for the one-time desk code printed by the service. The card is built
-// here so the generated page carries no hand-authored sign-in markup.
-function deskSignIn() {
-  if (signInShown) return;
-  signInShown = true;
-  setBusy(true);
-  stateLine.textContent = 'signed out';
-  const card = el('article', 'msg system surface');
-  card.dataset.contour = 'card';
-  card.id = 'signin';
-  const body = el('div', 'body');
-  body.appendChild(el('strong', null, 'Desk sign-in'));
-  body.appendChild(el('p', null,
-    'Enter the one-time desk code from the server log. It is valid for 10 minutes and works once.'));
-  const field = el('div', 'field surface');
-  field.dataset.contour = 'card';
-  const code = el('input');
-  code.id = 'desk-code';
-  code.type = 'text';
-  code.placeholder = 'Desk code';
-  code.autocomplete = 'one-time-code';
-  code.spellcheck = false;
-  code.setAttribute('aria-label', 'Desk code');
-  field.appendChild(code);
-  body.appendChild(field);
-  const button = el('button', 'popit-button surface', 'Sign in');
-  button.type = 'button';
-  button.dataset.contour = 'card';
-  body.appendChild(button);
-  card.appendChild(body);
-  log.appendChild(card);
-  async function submit() {
-    const value = code.value.trim();
-    if (!value) return;
-    button.disabled = true;
-    stateLine.textContent = 'signing in';
-    try {
-      const response = await fetch('/api/signin', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: value })
-      });
-      const data = await readJson(response);
-      if (!response.ok) throw new Error(data.detail || data.error || ('sign-in ' + response.status));
-      location.reload();
-    } catch (error) {
-      button.disabled = false;
-      systemLine('Desk sign-in refused: ' + error.message, 'desk-code-refused', 'refused');
-      stateLine.textContent = 'signed out';
-    }
-  }
-  button.addEventListener('click', submit);
-  code.addEventListener('keydown', function (event) {
-    if (event.key === 'Enter') { event.preventDefault(); submit(); }
-  });
-  code.focus();
-  scroll();
+// The chat is the owner's desk, not a public post. A browser with no live session goes to the account page;
+// it is never asked for a startup code, and no sign-in markup is built here. The session cookie is the only
+// thing this page presents, and the server checks it on every read and write.
+function goSignIn() {
+  location.assign('/sign-in');
 }
 
 async function history() {
   const response = await fetch('/api/history', { cache: 'no-store' });
-  if (response.status === 401) { deskSignIn(); return false; }
+  if (response.status === 401) { goSignIn(); return false; }
   if (!response.ok) throw new Error('history ' + response.status);
   const data = await readJson(response);
   log.innerHTML = '';
@@ -766,6 +716,89 @@ clear.addEventListener('click', async function () {
   if (response.ok) { await history(); stateLine.textContent = modelName || 'ready'; }
 });
 
+// Account controls live in the app, not on a help page: the owner changes the password and signs out here.
+function accountPanel() {
+  if (document.getElementById('account-panel')) return;
+  const card = el('article', 'msg system surface account');
+  card.id = 'account-panel';
+  card.dataset.contour = 'card';
+  const body = el('div', 'body');
+  body.appendChild(el('strong', null, 'Account'));
+  body.appendChild(el('p', null, 'Change the password for this account.'));
+  const current = el('input');
+  current.type = 'password';
+  current.placeholder = 'Current password';
+  current.autocomplete = 'current-password';
+  const next = el('input');
+  next.type = 'password';
+  next.placeholder = 'New password (10+ characters)';
+  next.autocomplete = 'new-password';
+  const again = el('input');
+  again.type = 'password';
+  again.placeholder = 'Confirm new password';
+  again.autocomplete = 'new-password';
+  const save = el('button', 'popit-button surface', 'Change password');
+  save.type = 'button';
+  const close = el('button', 'ghost popit-button surface', 'Close');
+  close.type = 'button';
+  const note = el('p', 'stamp', '');
+  save.dataset.contour = 'card';
+  close.dataset.contour = 'card';
+  function wrap(input) {
+    const box = el('div', 'field surface');
+    box.dataset.contour = 'card';
+    box.appendChild(input);
+    return box;
+  }
+  body.appendChild(wrap(current));
+  body.appendChild(wrap(next));
+  body.appendChild(wrap(again));
+  body.appendChild(save);
+  body.appendChild(close);
+  body.appendChild(note);
+  card.appendChild(body);
+  log.appendChild(card);
+  scroll();
+  current.focus();
+  close.addEventListener('click', function () { card.remove(); });
+  save.addEventListener('click', async function () {
+    if (next.value !== again.value) {
+      note.textContent = 'The new passwords do not match.';
+      return;
+    }
+    save.disabled = true;
+    try {
+      const response = await fetch('/api/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current: current.value, new: next.value })
+      });
+      if (response.status === 401) { goSignIn(); return; }
+      const data = await readJson(response);
+      if (!response.ok) throw new Error(data.detail || data.error || ('password ' + response.status));
+      current.value = '';
+      next.value = '';
+      again.value = '';
+      note.textContent = 'Password changed. Other sessions are signed out.';
+    } catch (error) {
+      note.textContent = 'Password not changed: ' + error.message;
+    } finally {
+      save.disabled = false;
+    }
+  });
+}
+
+if (accountButton) accountButton.addEventListener('click', accountPanel);
+if (signoutButton) signoutButton.addEventListener('click', async function () {
+  signoutButton.disabled = true;
+  try {
+    await fetch('/api/signout', { method: 'POST' });
+  } catch (error) {
+    // The redirect below is the point: the server has already had its chance to revoke the row.
+  }
+  location.assign('/sign-in');
+});
+
 // Every boot call is bounded: a fetch that never answers left the header saying "connecting" with
 // nothing to act on, which reads as a dead app rather than a refused one.
 function soon(promise, ms, what) {
@@ -789,7 +822,7 @@ async function boot() {
     modelName = health.model || '';
     stateLine.textContent = 'reading history';
     const loaded = await soon(history(), 8000, 'history');
-    if (loaded === false) { deskSignIn(); return; }
+    if (loaded === false) return;
     // The label names the model the token asks for. A missing key is only ever stated after the server refuses
     // a send for that reason: a health flag read once at boot is not evidence, and painting "no model key" from
     // it told the owner his key was gone while every request was working.

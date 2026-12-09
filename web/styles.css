@@ -431,3 +431,22 @@ button, .attach, input, textarea { touch-action: manipulation; }
   font-size: 11px;
 }
 .code-out:empty { display: none; }
+
+/* The account panel is part of the chat, not a separate page: three password fields and two controls in the
+   same card the log uses. */
+#account-panel .body p { margin: 6px 0 4px; }
+#account-panel .field { margin: 8px 0; }
+#account-panel .field:focus-within { --surface-stroke: var(--gold); }
+#account-panel input {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 9px 10px;
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  font: inherit;
+}
+#account-panel input:focus { outline: none; }
+#account-panel button { margin: 6px 8px 0 0; }
+#account-panel .stamp { color: var(--gold); }

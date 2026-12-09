@@ -21,6 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -336,6 +337,7 @@ struct Reply { int status = 200; std::string type = "application/json; charset=u
 static const char* reason_for(int status) {
     switch (status) {
         case 200: return "OK";
+        case 303: return "See Other";
         case 400: return "Bad Request";
         case 404: return "Not Found";
         case 401: return "Unauthorized";
@@ -398,14 +400,46 @@ static std::string cookie_value(const Request& request, const std::string& name)
     return {};
 }
 
-// The desk's own code alphabet and normal form: the code may be typed with hyphens or spaces, and the hash is
-// always over the upper-case alphanumerics the ledger holds. This is the same normal form desk_auth.py uses.
-static std::string normalize_code(const std::string& value) {
+// A form body is application/x-www-form-urlencoded. The field reader decodes `+` and `%XX`; a name that is
+// absent answers empty, so a handler refuses by its own name rather than reading a value that was not sent.
+static std::string url_decode(const std::string& value) {
+    auto nibble = [](unsigned char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
     std::string out;
-    for (unsigned char c : value) {
-        if (isalnum(c)) out += static_cast<char>(toupper(c));
+    for (size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if (c == '+') {
+            out += ' ';
+        } else if (c == '%' && i + 2 < value.size() &&
+                   nibble(static_cast<unsigned char>(value[i + 1])) >= 0 &&
+                   nibble(static_cast<unsigned char>(value[i + 2])) >= 0) {
+            out += static_cast<char>(nibble(static_cast<unsigned char>(value[i + 1])) * 16 +
+                                     nibble(static_cast<unsigned char>(value[i + 2])));
+            i += 2;
+        } else {
+            out += c;
+        }
     }
     return out;
+}
+
+static std::string form_field(const std::string& body, const std::string& name) {
+    size_t at = 0;
+    while (at <= body.size()) {
+        const size_t end = body.find('&', at);
+        const std::string pair = body.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        const size_t equals = pair.find('=');
+        if (equals != std::string::npos && url_decode(pair.substr(0, equals)) == name) {
+            return url_decode(pair.substr(equals + 1));
+        }
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return {};
 }
 
 static std::string key_path() { return g_secret + "/tokenrouter.key"; }
@@ -1058,13 +1092,21 @@ static bool store_init() {
              "CREATE TABLE IF NOT EXISTS steering(id TEXT PRIMARY KEY, turn TEXT NOT NULL, at TEXT NOT NULL,"
              " text TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, delivered_at TEXT, applied_at TEXT,"
              " request_digest TEXT, note TEXT);"
-             // The owner desk session. A one-time code is minted on this machine, hashed at rest and spent on
-             // the first sign-in; the browser then holds a 30-day session cookie that is hashed at rest and
-             // revocable by name. These are the desk_auth.py rules, carried by this service's own TLS door.
+             // Accounts and sessions. A password is stored only as a scrypt hash. The session cookie's token is
+             // stored only as a SHA-256 hash. A reset token is printed once by the operator and stored as a hash.
+             // The old desk_codes table is kept so an older store's rows stay evidence, but nothing mints a code.
+             "CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+             " username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL,"
+             " role TEXT NOT NULL DEFAULT 'owner', status TEXT NOT NULL DEFAULT 'active',"
+             " failed_attempts INTEGER NOT NULL DEFAULT 0, locked_until TEXT NOT NULL DEFAULT '',"
+             " created_at TEXT NOT NULL, last_login_at TEXT NOT NULL DEFAULT '');"
+             "CREATE TABLE IF NOT EXISTS reset_tokens(token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL,"
+             " created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT NOT NULL DEFAULT '');"
              "CREATE TABLE IF NOT EXISTS desk_codes(code_hash TEXT PRIMARY KEY, caller TEXT NOT NULL,"
              " created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT);"
              "CREATE TABLE IF NOT EXISTS desk_sessions(token_hash TEXT PRIMARY KEY, caller TEXT NOT NULL,"
-             " created_at TEXT NOT NULL, last_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT);");
+             " created_at TEXT NOT NULL, last_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT,"
+             " account_id INTEGER NOT NULL DEFAULT 0);");
         // A turn now reports what it is doing, not only whether it is running (Art. 2.6). An older store keeps
         // its rows; the column is added once and stays empty for turns that already finished.
         exec(db, "ALTER TABLE turns ADD COLUMN phase TEXT");
@@ -1086,42 +1128,271 @@ static bool store_init() {
         exec(db, "ALTER TABLE collab ADD COLUMN origin_controller TEXT");
         exec(db, "ALTER TABLE collab ADD COLUMN origin_evidence TEXT");
         exec(db, "ALTER TABLE collab ADD COLUMN speaker TEXT");
+        // An older store predates the account id on a session row. Its rows keep their hash and caller, but a
+        // session without an account is not a live desk session; the owner signs in again after the upgrade.
+        exec(db, "ALTER TABLE desk_sessions ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0");
     }
     sqlite3_close(db);
     return held;
 }
 
-// A one-time desk code is minted at startup, never on demand: the owner reads it from the service journal or
-// data/desk-code.txt, and the first successful sign-in spends it. A restart mints a new code and invalidates an
-// unused old one, so a code cannot outlive the process that printed it. The session survives the restart.
-static void desk_code_mint() {
-    sqlite3* db = db_open();
-    if (!db) return;
-    exec(db, "DELETE FROM desk_codes WHERE used_at IS NULL");
-    unsigned char raw[6] = {0};
-    if (RAND_bytes(raw, sizeof(raw)) != 1) {
-        sqlite3_close(db);
-        return;
+// ---------------------------------------------------------------- accounts
+// A password is never stored, logged or returned. scrypt (OpenSSL's EVP_PBE_scrypt) hashes it with a random
+// 16-byte salt; the stored string names the cost so a later cost change can verify old rows and rehash them.
+// The session table keeps only a SHA-256 of the cookie token, and the reset table keeps only a hash of a token
+// the operator prints once.
+static std::string hex_encode(const unsigned char* bytes, size_t length) {
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(length * 2);
+    for (size_t i = 0; i < length; ++i) {
+        out += digits[bytes[i] >> 4];
+        out += digits[bytes[i] & 15];
     }
-    char hex[13] = {0};
-    for (int i = 0; i < 6; ++i) snprintf(hex + i * 2, 3, "%02X", raw[i]);
-    const std::string code = std::string(hex, 4) + "-" + std::string(hex + 4, 4) + "-" + std::string(hex + 8, 4);
-    const std::string hash = sha256_hex(normalize_code(code));
+    return out;
+}
+
+static int hex_value(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool hex_decode(const std::string& text, std::vector<unsigned char>& out) {
+    if (text.size() % 2 != 0) return false;
+    out.clear();
+    out.reserve(text.size() / 2);
+    for (size_t i = 0; i < text.size(); i += 2) {
+        int high = hex_value(static_cast<unsigned char>(text[i]));
+        int low = hex_value(static_cast<unsigned char>(text[i + 1]));
+        if (high < 0 || low < 0) return false;
+        out.push_back(static_cast<unsigned char>((high << 4) | low));
+    }
+    return true;
+}
+
+static std::string path_escape(const std::string& value) {
+    std::string out;
+    out.reserve(value.size() + 16);
+    for (char c : value) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+static std::string password_hash(const std::string& password) {
+    unsigned char salt[16] = {0};
+    unsigned char digest[32] = {0};
+    if (RAND_bytes(salt, sizeof(salt)) != 1) return {};
+    if (EVP_PBE_scrypt(password.data(), password.size(), salt, sizeof(salt), 32768, 8, 1,
+                       64ull * 1024 * 1024, digest, sizeof(digest)) != 1) return {};
+    return "scrypt$32768$8$1$" + hex_encode(salt, sizeof(salt)) + "$" +
+           hex_encode(digest, sizeof(digest));
+}
+
+static bool password_verify(const std::string& password, const std::string& stored) {
+    std::vector<std::string> parts;
+    size_t at = 0;
+    while (true) {
+        const size_t dollar = stored.find('$', at);
+        parts.push_back(stored.substr(at, dollar == std::string::npos ? std::string::npos : dollar - at));
+        if (dollar == std::string::npos) break;
+        at = dollar + 1;
+    }
+    if (parts.size() != 6 || parts[0] != "scrypt") return false;
+    char* end = nullptr;
+    const long n = strtol(parts[1].c_str(), &end, 10);
+    if (!end || *end) return false;
+    const long r = strtol(parts[2].c_str(), &end, 10);
+    if (!end || *end) return false;
+    const long p = strtol(parts[3].c_str(), &end, 10);
+    if (!end || *end) return false;
+    if (n < 1024 || n > 1048576 || r < 1 || r > 32 || p < 1 || p > 16) return false;
+    std::vector<unsigned char> salt, wanted;
+    if (!hex_decode(parts[4], salt) || !hex_decode(parts[5], wanted)) return false;
+    if (salt.size() < 8 || wanted.size() < 16 || wanted.size() > 64) return false;
+    std::vector<unsigned char> derived(wanted.size());
+    if (EVP_PBE_scrypt(password.data(), password.size(), salt.data(), salt.size(),
+                       static_cast<uint64_t>(n), static_cast<uint64_t>(r), static_cast<uint64_t>(p),
+                       64ull * 1024 * 1024, derived.data(), derived.size()) != 1) return false;
+    return CRYPTO_memcmp(derived.data(), wanted.data(), wanted.size()) == 0;
+}
+
+struct Account {
+    long long id = 0;
+    std::string username, password_hash, role, status, locked_until;
+    int failed_attempts = 0;
+};
+
+static bool account_by_username(sqlite3* db, const std::string& username, Account& account) {
     sqlite3_stmt* q = nullptr;
-    if (sqlite3_prepare_v2(db, "INSERT INTO desk_codes(code_hash, caller, created_at, expires_at, used_at)"
-                               " VALUES(?,?,?,?,NULL)", -1, &q, nullptr) == SQLITE_OK) {
-        const std::string at = utc_iso(), expires = utc_iso_offset(600);
+    bool found = false;
+    if (sqlite3_prepare_v2(db, "SELECT id, username, password_hash, role, status, failed_attempts,"
+                               " locked_until FROM accounts WHERE username = ?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            account.id = sqlite3_column_int64(q, 0);
+            account.username = column_text(q, 1);
+            account.password_hash = column_text(q, 2);
+            account.role = column_text(q, 3);
+            account.status = column_text(q, 4);
+            account.failed_attempts = sqlite3_column_int(q, 5);
+            account.locked_until = column_text(q, 6);
+            found = true;
+        }
+        sqlite3_finalize(q);
+    }
+    return found;
+}
+
+static int account_count(sqlite3* db) {
+    sqlite3_stmt* q = nullptr;
+    int count = -1;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM accounts", -1, &q, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(q) == SQLITE_ROW) count = sqlite3_column_int(q, 0);
+        sqlite3_finalize(q);
+    }
+    return count;
+}
+
+static bool accounts_empty() {
+    sqlite3* db = db_open();
+    if (!db) return false;
+    const int count = account_count(db);
+    sqlite3_close(db);
+    return count == 0;
+}
+
+static bool username_ok(const std::string& name) {
+    if (name.size() < 3 || name.size() > 32) return false;
+    for (unsigned char c : name) {
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+static bool session_create(sqlite3* db, long long account_id, const std::string& username,
+                           std::string& token, std::string& expires) {
+    unsigned char raw[32] = {0};
+    if (RAND_bytes(raw, sizeof(raw)) != 1) return false;
+    token = hex_encode(raw, sizeof(raw));
+    expires = utc_iso_offset(30 * 86400);
+    sqlite3_stmt* q = nullptr;
+    bool held = false;
+    if (sqlite3_prepare_v2(db, "INSERT INTO desk_sessions(token_hash, caller, created_at, last_at, expires_at,"
+                               " revoked_at, account_id) VALUES(?,?,?,?,?,NULL,?)", -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso(), hash = sha256_hex(token);
         sqlite3_bind_text(q, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 2, "owner", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, username.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 4, expires.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 5, expires.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 6, account_id);
+        held = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    return held;
+}
+
+static bool session_user(const Request& request, Account& account) {
+    const std::string token = cookie_value(request, "basement_session");
+    if (token.empty()) return false;
+    sqlite3* db = db_open();
+    if (!db) return false;
+    sqlite3_stmt* q = nullptr;
+    bool live = false;
+    if (sqlite3_prepare_v2(db, "SELECT a.id, a.username, a.password_hash, a.role, a.status,"
+                               " a.failed_attempts, a.locked_until, s.expires_at, s.revoked_at"
+                               " FROM desk_sessions s JOIN accounts a ON a.id = s.account_id"
+                               " WHERE s.token_hash = ?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            account.id = sqlite3_column_int64(q, 0);
+            account.username = column_text(q, 1);
+            account.password_hash = column_text(q, 2);
+            account.role = column_text(q, 3);
+            account.status = column_text(q, 4);
+            account.failed_attempts = sqlite3_column_int(q, 5);
+            account.locked_until = column_text(q, 6);
+            const std::string expires = column_text(q, 7);
+            const std::string revoked = column_text(q, 8);
+            live = account.status == "active" && account.role == "owner" && revoked.empty() &&
+                   expires > utc_iso();
+        }
+        sqlite3_finalize(q);
+    }
+    if (live && sqlite3_prepare_v2(db, "UPDATE desk_sessions SET last_at = ? WHERE token_hash = ?", -1, &q,
+                                   nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_step(q);
         sqlite3_finalize(q);
     }
     sqlite3_close(db);
-    const std::string path = g_data + "/desk-code.txt";
-    if (write_file(path, code + "\n")) chmod(path.c_str(), S_IRUSR | S_IWUSR);
-    std::fprintf(stderr, "desk code: %s (valid 10 minutes, one use; written to %s)\n", code.c_str(), path.c_str());
+    return live;
+}
+
+static bool owner_session(const Request& request) {
+    Account account;
+    return session_user(request, account);
+}
+
+static int issue_reset(const std::string& username) {
+    if (!file_present(db_path())) {
+        printf("refused: store-absent %s\n", db_path().c_str());
+        return 1;
+    }
+    sqlite3* db = db_open();
+    if (!db) {
+        printf("refused: store-unavailable %s\n", db_path().c_str());
+        return 1;
+    }
+    Account account;
+    if (!account_by_username(db, username, account)) {
+        sqlite3_close(db);
+        printf("refused: account-absent %s\n", username.c_str());
+        return 1;
+    }
+    if (account.status == "disabled") {
+        sqlite3_close(db);
+        printf("refused: account-disabled %s\n", account.username.c_str());
+        return 1;
+    }
+    unsigned char raw[32] = {0};
+    if (RAND_bytes(raw, sizeof(raw)) != 1) {
+        sqlite3_close(db);
+        printf("refused: random-absent\n");
+        return 1;
+    }
+    const std::string token = hex_encode(raw, sizeof(raw));
+    const std::string at = utc_iso(), expires = utc_iso_offset(15 * 60);
+    sqlite3_stmt* q = nullptr;
+    bool held = false;
+    if (sqlite3_prepare_v2(db, "INSERT INTO reset_tokens(token_hash, account_id, created_at, expires_at, used_at)"
+                               " VALUES(?,?,?,?,'')", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, expires.c_str(), -1, SQLITE_TRANSIENT);
+        held = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    if (!held) {
+        printf("refused: reset-token-unwritable\n");
+        return 1;
+    }
+    printf("reset token for %s (valid 15 minutes, works once):\n%s\n", account.username.c_str(), token.c_str());
+    return 0;
 }
 
 static const char* kPlaneNames[] = {"working", "episodic", "semantic", "procedural", "social",
@@ -2963,130 +3234,450 @@ static Reply handle_api_chat(const Request& request) {
     return reply;
 }
 
-// The owner desk session is one cookie, checked against a hashed row. There is no access by reaching the port:
-// a missing or expired cookie is desk-signin-required, and the code that creates the cookie is one-use.
-static bool owner_session(const Request& request) {
-    const std::string token = cookie_value(request, "basement_session");
-    if (token.empty()) return false;
-    const std::string hash = sha256_hex(token);
-    sqlite3* db = db_open();
-    if (!db) return false;
-    bool live = false;
-    sqlite3_stmt* q = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT caller, expires_at, revoked_at FROM desk_sessions"
-                               " WHERE token_hash = ?", -1, &q, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(q, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            const std::string caller = column_text(q, 0);
-            const std::string expires = column_text(q, 1);
-            const std::string revoked = column_text(q, 2);
-            live = caller == "owner" && revoked.empty() && expires > utc_iso();
-        }
-        sqlite3_finalize(q);
+// ---------------------------------------------------------------- account pages and handlers
+// The sign-in, sign-up and reset pages are real forms. A form posts to this service and the service answers
+// with a redirect and the session cookie, or with the same page and an error. Nothing here prints a password
+// or a token: the stored value is a hash, and the reset token is printed only by the operator's own command.
+static Reply redirect_to(const std::string& location, const std::string& extra = std::string()) {
+    Reply reply;
+    reply.status = 303;
+    reply.type = "text/plain; charset=utf-8";
+    reply.body = "";
+    reply.extra = "Location: " + location + "\r\n" + extra;
+    return reply;
+}
+
+static std::string session_cookie(const std::string& token) {
+    return "Set-Cookie: basement_session=" + token +
+           "; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000\r\n";
+}
+
+static std::string cookie_clear() {
+    return "Set-Cookie: basement_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0\r\n";
+}
+
+static Reply auth_reply(const std::string& html, int status) {
+    Reply reply;
+    reply.status = status;
+    reply.type = "text/html; charset=utf-8";
+    reply.body = html;
+    reply.no_store = true;
+    return reply;
+}
+
+static std::string auth_head(const std::string& title) {
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+           "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
+           "<meta name=\"theme-color\" content=\"#0c0e11\">\n"
+           "<title>" + path_escape(title) + " - Basement Chat</title>\n"
+           "<link rel=\"manifest\" href=\"/manifest.webmanifest\">\n"
+           "<link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\">\n"
+           "<link rel=\"stylesheet\" href=\"/controls.css\">\n"
+           "<link rel=\"stylesheet\" href=\"/styles.css\">\n"
+           "<link rel=\"stylesheet\" href=\"/auth.css\">\n"
+           "</head>\n<body class=\"auth\">\n<main class=\"auth-card\">\n";
+}
+
+static std::string auth_page(const std::string& title, const std::string& heading,
+                             const std::string& intro, const std::string& error,
+                             const std::string& note, const std::string& form,
+                             const std::string& alt) {
+    std::string page = auth_head(title);
+    page += "<div class=\"auth-mark\" aria-hidden=\"true\"></div>\n";
+    page += "<h1>" + path_escape(heading) + "</h1>\n";
+    page += "<p class=\"auth-intro\">" + path_escape(intro) + "</p>\n";
+    if (!error.empty()) page += "<p class=\"auth-error\" role=\"alert\">" + path_escape(error) + "</p>\n";
+    if (!note.empty()) page += "<p class=\"auth-note\">" + path_escape(note) + "</p>\n";
+    page += form;
+    if (!alt.empty()) page += "<div class=\"auth-alt\">" + alt + "</div>\n";
+    page += "</main>\n</body>\n</html>\n";
+    return page;
+}
+
+static std::string auth_form(const std::string& action, const std::string& submit, bool signup,
+                             const std::string& username) {
+    std::string form = "<form class=\"auth-form\" method=\"post\" action=\"" + action + "\">\n";
+    form += "<label for=\"username\">Username</label>\n"
+            "<input id=\"username\" name=\"username\" type=\"text\" autocomplete=\"username\""
+            " autocapitalize=\"none\" spellcheck=\"false\" required maxlength=\"32\" value=\"" +
+            path_escape(username) + "\">\n";
+    form += "<label for=\"password\">" + std::string(signup ? "Password (10+ characters)" : "Password") +
+            "</label>\n<input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"" +
+            std::string(signup ? "new-password" : "current-password") + "\" required maxlength=\"200\">\n";
+    if (signup) {
+        form += "<label for=\"confirm\">Confirm password</label>\n"
+                "<input id=\"confirm\" name=\"confirm\" type=\"password\" autocomplete=\"new-password\""
+                " required maxlength=\"200\">\n";
     }
-    if (live && sqlite3_prepare_v2(db, "UPDATE desk_sessions SET last_at = ? WHERE token_hash = ?", -1, &q,
-                                   nullptr) == SQLITE_OK) {
+    form += "<button class=\"auth-submit\" type=\"submit\">" + submit + "</button>\n</form>\n";
+    return form;
+}
+
+static Reply signin_page(const Request& request, const std::string& error, int status,
+                         const std::string& username, const std::string& notice) {
+    if (status == 200 && error.empty() && owner_session(request)) return redirect_to("/");
+    std::string alt = "<a href=\"/reset\">Forgot password?</a>";
+    if (accounts_empty()) {
+        alt = "<a href=\"/sign-up\">First run: create the owner account</a> " + alt;
+    }
+    return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.", error, notice,
+                                auth_form("/sign-in", "Sign in", false, username), alt), status);
+}
+
+static Reply signup_page(const std::string& error, int status) {
+    if (!accounts_empty()) {
+        return auth_reply(auth_page("Sign up", "Registration is closed",
+                                    "This desk already has its owner account.", "", "", "",
+                                    "<a href=\"/sign-in\">Sign in</a>"), status);
+    }
+    return auth_reply(auth_page("Sign up", "Create the owner account",
+                                "The first account owns this desk. Use 10 or more characters for the password.",
+                                error, "", auth_form("/sign-up", "Create account", true, ""),
+                                "<a href=\"/sign-in\">Already have an account? Sign in</a>"), status);
+}
+
+static Reply reset_page(const std::string& error, int status, const std::string& username) {
+    std::string form = "<form class=\"auth-form\" method=\"post\" action=\"/reset\">\n";
+    form += "<label for=\"username\">Username</label>\n"
+            "<input id=\"username\" name=\"username\" type=\"text\" autocomplete=\"username\""
+            " autocapitalize=\"none\" spellcheck=\"false\" required maxlength=\"32\" value=\"" +
+            path_escape(username) + "\">\n";
+    form += "<label for=\"token\">Reset token</label>\n"
+            "<input id=\"token\" name=\"token\" type=\"text\" autocomplete=\"one-time-code\""
+            " autocapitalize=\"none\" spellcheck=\"false\" required maxlength=\"128\">\n";
+    form += "<label for=\"password\">New password (10+ characters)</label>\n"
+            "<input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"new-password\""
+            " required maxlength=\"200\">\n";
+    form += "<label for=\"confirm\">Confirm new password</label>\n"
+            "<input id=\"confirm\" name=\"confirm\" type=\"password\" autocomplete=\"new-password\""
+            " required maxlength=\"200\">\n";
+    form += "<button class=\"auth-submit\" type=\"submit\">Set new password</button>\n</form>\n";
+    std::string alt = "<a href=\"/sign-in\">Back to sign-in</a>"
+                      "<span class=\"auth-hint\">The operator runs <code>deploy/reset-token.sh &lt;username&gt;</code>"
+                      " as root. The token prints once and works once.</span>";
+    return auth_reply(auth_page("Reset password", "Reset password",
+                                "Set a new password with a reset token.", error, "", form, alt), status);
+}
+
+static Reply handle_signin_form(const Request& request) {
+    if (owner_session(request)) return redirect_to("/");
+    const std::string username = trim(form_field(request.body, "username"));
+    const std::string password = form_field(request.body, "password");
+    if (username.empty() || password.empty()) {
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                    "Enter your username and password.", "",
+                                    auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), 400);
+    }
+    sqlite3* db = db_open();
+    if (!db) return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                        "The account store is not available.", "", "", ""), 503);
+    Account account;
+    if (!account_by_username(db, username, account)) {
+        sqlite3_close(db);
+        refuse_record("account-signin-refused", "/sign-in");
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                    "That username or password is not correct.", "",
+                                    auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), 401);
+    }
+    if (account.status == "disabled") {
+        sqlite3_close(db);
+        refuse_record("account-disabled", "/sign-in");
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                    "This account is disabled. The operator can enable it.", "",
+                                    auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), 403);
+    }
+    const std::string now = utc_iso();
+    if (!account.locked_until.empty() && account.locked_until > now) {
+        sqlite3_close(db);
+        refuse_record("account-locked", "/sign-in");
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                    "This account is locked after 5 wrong passwords. Try again after 15 minutes.",
+                                    "", auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), 403);
+    }
+    if (!password_verify(password, account.password_hash)) {
+        const int failed = account.failed_attempts + 1;
+        sqlite3_stmt* q = nullptr;
+        if (failed >= 5) {
+            if (sqlite3_prepare_v2(db, "UPDATE accounts SET failed_attempts=0, locked_until=? WHERE id=?",
+                                   -1, &q, nullptr) == SQLITE_OK) {
+                const std::string until = utc_iso_offset(15 * 60);
+                sqlite3_bind_text(q, 1, until.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(q, 2, account.id);
+                sqlite3_step(q);
+                sqlite3_finalize(q);
+            }
+        } else if (sqlite3_prepare_v2(db, "UPDATE accounts SET failed_attempts=? WHERE id=?", -1, &q,
+                                      nullptr) == SQLITE_OK) {
+            sqlite3_bind_int(q, 1, failed);
+            sqlite3_bind_int64(q, 2, account.id);
+            sqlite3_step(q);
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+        refuse_record("account-signin-refused", "/sign-in");
+        const std::string detail = failed >= 5
+            ? "This account is locked after 5 wrong passwords. Try again after 15 minutes."
+            : "That username or password is not correct.";
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.", detail, "",
+                                    auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), failed >= 5 ? 403 : 401);
+    }
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE accounts SET failed_attempts=0, locked_until='', last_login_at=?"
+                               " WHERE id=?", -1, &q, nullptr) == SQLITE_OK) {
         const std::string at = utc_iso();
         sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 2, hash.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
         sqlite3_step(q);
         sqlite3_finalize(q);
     }
+    std::string token, expires;
+    const bool held = session_create(db, account.id, account.username, token, expires);
     sqlite3_close(db);
-    return live;
+    if (!held) return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                          "The session could not be stored. Try again.", "", "", ""), 503);
+    return redirect_to("/", session_cookie(token));
 }
 
-// POST /api/signin {code}. The code is checked and spent in one transaction-shaped write; the session token is
-// returned only in an HttpOnly, Secure, SameSite=Strict cookie and only its SHA-256 is stored.
-static Reply handle_signin(const Request& request) {
-    Reply reply;
-    std::string code;
-    if (!json_field(request.body, "code", code) || normalize_code(code).empty()) {
-        reply.status = 400;
-        reply.body = json_error("desk-code-absent", "send {\"code\":\"the one-time desk code\"}");
+static Reply handle_signup_form(const Request& request) {
+    sqlite3* db = db_open();
+    if (!db) return auth_reply(auth_page("Sign up", "Create the owner account", "The store is not available.",
+                                        "The account store is not available.", "", "", ""), 503);
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        return auth_reply(auth_page("Sign up", "Create the owner account", "The store is not available.",
+                                    "The account store is busy. Try again.", "", "", ""), 503);
+    }
+    if (account_count(db) > 0) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return signup_page("", 403);
+    }
+    const std::string username = trim(form_field(request.body, "username"));
+    const std::string password = form_field(request.body, "password");
+    const std::string confirm = form_field(request.body, "confirm");
+    std::string problem;
+    if (!username_ok(username)) problem = "Use 3 to 32 letters, numbers, dots, dashes or underscores.";
+    else if (password.size() < 10 || password.size() > 200) problem = "The password must have 10 to 200 characters.";
+    else if (password != confirm) problem = "The passwords do not match.";
+    if (!problem.empty()) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return signup_page(problem, 400);
+    }
+    const std::string hash = password_hash(password);
+    if (hash.empty()) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return auth_reply(auth_page("Sign up", "Create the owner account", "The store is not available.",
+                                    "The password could not be hashed.", "", "", ""), 503);
+    }
+    sqlite3_stmt* q = nullptr;
+    bool inserted = false;
+    if (sqlite3_prepare_v2(db, "INSERT INTO accounts(username, password_hash, role, status, failed_attempts,"
+                               " locked_until, created_at, last_login_at)"
+                               " VALUES(?,?,'owner','active',0,'',?,'')", -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, hash.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        inserted = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    if (!inserted) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return signup_page("That username is taken. Choose another.", 409);
+    }
+    const long long account_id = sqlite3_last_insert_rowid(db);
+    std::string token, expires;
+    const bool held = session_create(db, account_id, username, token, expires);
+    if (!held) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return auth_reply(auth_page("Sign up", "Create the owner account", "The store is not available.",
+                                    "The session could not be stored.", "", "", ""), 503);
+    }
+    sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    return redirect_to("/", session_cookie(token));
+}
+
+static Reply handle_reset_form(const Request& request) {
+    const std::string username = trim(form_field(request.body, "username"));
+    const std::string token = trim(form_field(request.body, "token"));
+    const std::string password = form_field(request.body, "password");
+    const std::string confirm = form_field(request.body, "confirm");
+    std::string problem;
+    if (password.size() < 10 || password.size() > 200) problem = "The password must have 10 to 200 characters.";
+    else if (password != confirm) problem = "The passwords do not match.";
+    else if (username.empty() || token.empty()) problem = "Enter the username and the reset token.";
+    if (!problem.empty()) return reset_page(problem, 400, username);
+    sqlite3* db = db_open();
+    if (!db) return reset_page("The account store is not available.", 503, username);
+    Account account;
+    if (!account_by_username(db, username, account) || account.status == "disabled") {
+        sqlite3_close(db);
+        refuse_record("reset-token-refused", "/reset");
+        return reset_page("That reset token is not valid or has expired.", 401, username);
+    }
+    const std::string at = utc_iso();
+    sqlite3_stmt* q = nullptr;
+    bool found = false;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM reset_tokens WHERE token_hash=? AND account_id=?"
+                               " AND used_at='' AND expires_at > ?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        found = sqlite3_step(q) == SQLITE_ROW;
+        sqlite3_finalize(q);
+    }
+    if (!found) {
+        sqlite3_close(db);
+        refuse_record("reset-token-refused", "/reset");
+        return reset_page("That reset token is not valid or has expired.", 401, username);
+    }
+    const std::string hash = password_hash(password);
+    if (hash.empty()) {
+        sqlite3_close(db);
+        return reset_page("The password could not be hashed.", 503, username);
+    }
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        return reset_page("The account store is busy. Try again.", 503, username);
+    }
+    bool updated = false;
+    if (sqlite3_prepare_v2(db, "UPDATE accounts SET password_hash=?, status='active', failed_attempts=0,"
+                               " locked_until='' WHERE id=?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        updated = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1;
+        sqlite3_finalize(q);
+    }
+    if (updated && sqlite3_prepare_v2(db, "UPDATE reset_tokens SET used_at=? WHERE account_id=? AND used_at=''",
+                                      -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    if (updated && sqlite3_prepare_v2(db, "UPDATE desk_sessions SET revoked_at=? WHERE account_id=?"
+                                          " AND revoked_at=''", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_exec(db, updated ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    if (!updated) return reset_page("The password could not be stored. Try again.", 503, username);
+    return redirect_to("/sign-in?reset=1");
+}
+
+static Reply handle_signout(const Request& request) {
+    const std::string token = cookie_value(request, "basement_session");
+    if (!token.empty()) {
+        sqlite3* db = db_open();
+        if (db) {
+            sqlite3_stmt* q = nullptr;
+            if (sqlite3_prepare_v2(db, "UPDATE desk_sessions SET revoked_at=? WHERE token_hash=?", -1, &q,
+                                   nullptr) == SQLITE_OK) {
+                const std::string at = utc_iso();
+                sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 2, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(q);
+                sqlite3_finalize(q);
+            }
+            sqlite3_close(db);
+        }
+    }
+    return redirect_to("/sign-in", cookie_clear());
+}
+
+static Reply handle_password(const Request& request) {
+    Account account;
+    if (!session_user(request, account)) {
+        Reply reply;
+        reply.status = 401;
+        reply.body = json_error("desk-signin-required", "sign in at /sign-in");
         return reply;
     }
-    const std::string normalized = normalize_code(code);
-    const std::string hash = sha256_hex(normalized);
+    std::string current, next;
+    json_field(request.body, "current", current);
+    json_field(request.body, "new", next);
+    if (next.size() < 10 || next.size() > 200) {
+        Reply reply;
+        reply.status = 400;
+        reply.body = json_error("password-weak", "the new password must have 10 to 200 characters");
+        return reply;
+    }
+    if (!password_verify(current, account.password_hash)) {
+        refuse_record("password-current-refused", "/api/password");
+        Reply reply;
+        reply.status = 403;
+        reply.body = json_error("password-current-refused", "the current password is not correct");
+        return reply;
+    }
+    const std::string hash = password_hash(next);
+    if (hash.empty()) {
+        Reply reply;
+        reply.status = 503;
+        reply.body = json_error("password-hash-failed", "the password could not be hashed");
+        return reply;
+    }
     sqlite3* db = db_open();
     if (!db) {
+        Reply reply;
         reply.status = 503;
-        reply.body = json_error("store-unavailable", "the desk session store at " + db_path() + " cannot be opened");
+        reply.body = json_error("store-unavailable", "the account store cannot be opened");
         return reply;
     }
-    std::string caller, expires, used;
-    bool found = false;
     sqlite3_stmt* q = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT caller, expires_at, used_at FROM desk_codes WHERE code_hash = ?", -1, &q,
-                           nullptr) == SQLITE_OK) {
+    bool held = false;
+    if (sqlite3_prepare_v2(db, "UPDATE accounts SET password_hash=? WHERE id=?", -1, &q, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(q, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(q) == SQLITE_ROW) {
-            found = true;
-            caller = column_text(q, 0);
-            expires = column_text(q, 1);
-            used = column_text(q, 2);
+        sqlite3_bind_int64(q, 2, account.id);
+        held = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1;
+        sqlite3_finalize(q);
+    }
+    if (held) {
+        const std::string keep = sha256_hex(cookie_value(request, "basement_session"));
+        if (sqlite3_prepare_v2(db, "UPDATE desk_sessions SET revoked_at=? WHERE account_id=?"
+                                   " AND token_hash<>? AND revoked_at=''", -1, &q, nullptr) == SQLITE_OK) {
+            const std::string at = utc_iso();
+            sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(q, 2, account.id);
+            sqlite3_bind_text(q, 3, keep.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(q);
+            sqlite3_finalize(q);
         }
-        sqlite3_finalize(q);
-    }
-    if (!found || !used.empty() || expires <= utc_iso() || caller != "owner") {
-        sqlite3_close(db);
-        refuse_record("desk-code-refused", "/api/signin");
-        reply.status = 401;
-        reply.body = json_error("desk-code-refused", "that code is not live on this machine");
-        return reply;
-    }
-    bool spent = false;
-    if (sqlite3_prepare_v2(db, "UPDATE desk_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL", -1,
-                           &q, nullptr) == SQLITE_OK) {
-        const std::string at = utc_iso();
-        sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 2, hash.c_str(), -1, SQLITE_TRANSIENT);
-        spent = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1;
-        sqlite3_finalize(q);
-    }
-    if (!spent) {
-        sqlite3_close(db);
-        refuse_record("desk-code-refused", "/api/signin");
-        reply.status = 401;
-        reply.body = json_error("desk-code-refused", "that code is not live on this machine");
-        return reply;
-    }
-    unsigned char raw[32] = {0};
-    std::string token;
-    if (RAND_bytes(raw, sizeof(raw)) == 1) {
-        char token_hex[65] = {0};
-        for (int i = 0; i < 32; ++i) snprintf(token_hex + i * 2, 3, "%02x", raw[i]);
-        token = token_hex;
-    }
-    if (token.empty()) {
-        sqlite3_close(db);
-        reply.status = 503;
-        reply.body = json_error("session-token-absent", "the random source did not answer");
-        return reply;
-    }
-    const std::string session_expires = utc_iso_offset(30 * 86400);
-    bool session_held = false;
-    if (sqlite3_prepare_v2(db, "INSERT INTO desk_sessions(token_hash, caller, created_at, last_at, expires_at,"
-                               " revoked_at) VALUES(?,?,?,?,?,NULL)", -1, &q, nullptr) == SQLITE_OK) {
-        const std::string at = utc_iso();
-        const std::string token_hash = sha256_hex(token);
-        sqlite3_bind_text(q, 1, token_hash.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 2, "owner", -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 4, at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 5, session_expires.c_str(), -1, SQLITE_TRANSIENT);
-        session_held = sqlite3_step(q) == SQLITE_DONE;
-        sqlite3_finalize(q);
     }
     sqlite3_close(db);
-    if (!session_held) {
+    Reply reply;
+    if (!held) {
         reply.status = 503;
-        reply.body = json_error("session-unwritable", "the desk session could not be stored");
+        reply.body = json_error("password-unwritable", "the password could not be stored");
         return reply;
     }
-    reply.extra = "Set-Cookie: basement_session=" + token +
-                  "; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000\r\n";
-    reply.body = "{\"signed_in\":true,\"caller\":\"owner\",\"expires_at\":\"" + session_expires + "\"}";
+    reply.body = "{\"changed\":true}";
+    return reply;
+}
+
+static Reply handle_me(const Request& request) {
+    Account account;
+    if (!session_user(request, account)) {
+        Reply reply;
+        reply.status = 401;
+        reply.body = json_error("desk-signin-required", "sign in at /sign-in");
+        return reply;
+    }
+    Reply reply;
+    reply.body = "{\"username\":\"" + json_escape(account.username) + "\",\"role\":\"" +
+                 json_escape(account.role) + "\"}";
     return reply;
 }
 
@@ -3468,13 +4059,27 @@ static void turn_body(const std::string& turn_id) {
 static Reply route(const Request& request) {
     Reply reply;
 
-    if (request.method == "POST" && request.path == "/api/signin") return handle_signin(request);
-    // The owner desk gate. Only the sign-in, the bridge's origin-checked desk message, and the page's own
-    // contour/audio reports are answered without a session. Every other write, and every owner read, is 401.
+    // The account pages are the only HTML this service renders itself. They are answered before the desk gate
+    // because a person with no session is exactly who needs them. A signed-in visitor to /sign-in goes home.
+    if (request.method == "GET" && request.path == "/sign-in") {
+        return signin_page(request, "", 200, "",
+                           query_value(request.query, "reset") == "1"
+                               ? "Password reset. Sign in with the new password." : "");
+    }
+    if (request.method == "POST" && request.path == "/sign-in") return handle_signin_form(request);
+    if (request.method == "GET" && request.path == "/sign-up") return signup_page("", 200);
+    if (request.method == "POST" && request.path == "/sign-up") return handle_signup_form(request);
+    if (request.method == "GET" && request.path == "/reset") return reset_page("", 200, "");
+    if (request.method == "POST" && request.path == "/reset") return handle_reset_form(request);
+    if (request.method == "POST" && request.path == "/api/signout") return handle_signout(request);
+
+    // The owner desk gate. Only the bridge's origin-checked desk message and the page's own contour/audio reports
+    // are answered without a session. Every other write, and every owner read, is 401 with the same code.
     const bool bridge_post = request.method == "POST" && request.path == "/api/collab";
     const bool page_audit = request.path == "/api/refuse" || request.path.rfind("/api/event/", 0) == 0;
     const bool owner_read = request.path == "/api/history" || request.path == "/api/live" ||
-                            request.path == "/api/events" || request.path.rfind("/api/turn", 0) == 0 ||
+                            request.path == "/api/events" || request.path == "/api/me" ||
+                            request.path.rfind("/api/turn", 0) == 0 ||
                             request.path.rfind("/api/collab", 0) == 0 ||
                             request.path.rfind("/api/plane", 0) == 0 ||
                             request.path.rfind("/api/document", 0) == 0 ||
@@ -3482,11 +4087,12 @@ static Reply route(const Request& request) {
     if (!bridge_post && !page_audit && (request.method == "POST" || owner_read) && !owner_session(request)) {
         refuse_record("desk-signin-required", request.path);
         reply.status = 401;
-        reply.body = json_error("desk-signin-required",
-                                "this surface needs the owner desk session; POST /api/signin with the one-time code");
-        reply.extra = "WWW-Authenticate: Desk code\r\n";
+        reply.body = json_error("desk-signin-required", "this surface needs an owner session; sign in at /sign-in");
         return reply;
     }
+
+    if (request.method == "POST" && request.path == "/api/password") return handle_password(request);
+    if (request.method == "GET" && request.path == "/api/me") return handle_me(request);
 
     if (request.method == "GET" && request.path == "/health") {
         reply.body = std::string("{\"held\":true,\"schema\":\"") + kIdentitySchema +
@@ -4182,7 +4788,7 @@ static void serve_connection(int socket) {
                            "Referrer-Policy: no-referrer\r\n" +
                            "Content-Security-Policy: default-src 'self'; script-src 'self'; "
                            "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
-                           "worker-src 'self'; base-uri 'none'; form-action 'none'; "
+                           "worker-src 'self'; base-uri 'none'; form-action 'self'; "
                            "frame-ancestors 'none'\r\n" +
                            (reply.no_store ? std::string("Cache-Control: no-store\r\n") : "") +
                            reply.extra + "\r\n" + reply.body;
@@ -4223,7 +4829,7 @@ static int listen_on(const std::string& host, int port, std::string& error) {
 int main(int argc, char** argv) {
     std::string host = "127.0.0.1";
     int port = 8443;
-    std::string root;
+    std::string root, reset_user;
     for (int i = 1; i < argc; ++i) {
         std::string argument = argv[i];
         if (argument == "--host" && i + 1 < argc) host = argv[++i];
@@ -4234,11 +4840,19 @@ int main(int argc, char** argv) {
         else if (argument == "--origin" && i + 1 < argc) g_origin = argv[++i];
         else if (argument == "--contract" && i + 1 < argc) g_contract = argv[++i];
         else if (argument == "--selftest") g_selftest = true;
+        else if (argument == "--issue-reset" && i + 1 < argc) reset_user = argv[++i];
         else {
             printf("usage: basement-chat-posix [--host <ipv4>] [--port <n>] "
                    "[--web <dir>] [--data <dir>] [--secret <dir>] [--origin <url>]\n");
             return 2;
         }
+    }
+    if (!reset_user.empty()) {
+        if (g_data.empty()) {
+            printf("usage: basement-chat-posix --data <dir> --issue-reset <username>\n");
+            return 2;
+        }
+        return issue_reset(reset_user);
     }
     if (g_data.empty() || g_web.empty() || g_secret.empty()) {
         printf("usage: basement-chat-posix --web <dir> --data <dir> --secret <dir> ...\n");
@@ -4270,7 +4884,9 @@ int main(int argc, char** argv) {
     if (!make_tls(error)) { printf("refused: %s\n", error.c_str()); return 1; }
 
     bool store_held = store_init();
-    if (store_held) desk_code_mint();
+    // The startup code and its file are gone. A stale file from an older install is removed here as well as by
+    // the install path, so no fallback secret survives a restart.
+    if (store_held) std::remove((g_data + "/desk-code.txt").c_str());
     // The work lane. It is a real thread that performs stored steps, so an assignment advances while the process
     // is alive with nobody sending a message, and a restart resumes whatever was still pending.
     if (store_held) std::thread(assignment_worker_loop).detach();

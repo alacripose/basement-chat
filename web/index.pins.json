@@ -18,6 +18,20 @@
     "actions": [
       {
         "kind": "button",
+        "id": "account",
+        "class": "ghost popit-button surface",
+        "title": "Account and password",
+        "label": "Account"
+      },
+      {
+        "kind": "button",
+        "id": "signout",
+        "class": "ghost popit-button surface",
+        "title": "Sign out",
+        "label": "Sign out"
+      },
+      {
+        "kind": "button",
         "id": "sound",
         "class": "ghost popit-button surface",
         "title": "One chime for every tool call",

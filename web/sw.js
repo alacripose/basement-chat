@@ -11,9 +11,9 @@
 // restart no longer costs the answer. The shell string changes so a phone holding v7 loads the follower.
 // v9: each tool call paints its own event row, and the page plays one chime for it (AP-FB-BC-003 Art. 5-7).
 // The shell string changes so a phone holding v8 loads the event follower instead of the old tail loop.
-const SHELL = 'basement-chat-v9';
+const SHELL = 'basement-chat-v10';
 const FILES = ['/', '/styles.css', '/app.js', '/icon.svg', '/manifest.webmanifest'];
-const UNCACHED = ['/install', '/install.js', '/install.css', '/contour-boot.js', '/identity.json', '/health', '/basement-chat.cer', '/ca.cer'];
+const UNCACHED = ['/install', '/install.js', '/install.css', '/contour-boot.js', '/identity.json', '/health', '/basement-chat.cer', '/ca.cer', '/sign-in', '/sign-up', '/reset', '/auth.css'];
 
 self.addEventListener('install', function (event) {
   event.waitUntil(caches.open(SHELL).then(function (cache) { return cache.addAll(FILES); }));

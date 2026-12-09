@@ -27,8 +27,13 @@ install)
   echo "== install $STAMP $(date -u) =="
   systemctl stop popit-basement-chat
   echo "stop_exit=$?"
+  if [ -d "$STAGE/web" ]; then
+    cp -a "$STAGE/web/." web/
+    echo "web_copied=1"
+  fi
   install -m 755 bb.new basement-chat-posix
   echo "install_exit=$?"
+  rm -f data/desk-code.txt
   sha256sum basement-chat-posix
   systemctl start popit-basement-chat
   echo "start_exit=$?"
@@ -39,14 +44,18 @@ install)
   sha256sum "/proc/$PID/exe"
   systemctl show -p ActiveEnterTimestamp -p ExecMainStartTimestamp -p User popit-basement-chat
   curl -sk -o /dev/null -w 'page_http=%{http_code}\n' https://127.0.0.1:8443/
+  curl -sk -o /dev/null -w 'signup_http=%{http_code}\n' https://127.0.0.1:8443/sign-up
+  curl -sk -o /dev/null -w 'signin_http=%{http_code}\n' https://127.0.0.1:8443/sign-in
+  curl -sk -o /dev/null -w 'reset_http=%{http_code}\n' https://127.0.0.1:8443/reset
   curl -sk -o /srv/basement-chat/incoming/live-pins.json -w 'pins_http=%{http_code}\n' https://127.0.0.1:8443/index.pins.json
   sha256sum /srv/basement-chat/incoming/live-pins.json web/index.pins.json
   curl -sk https://127.0.0.1:8443/health
   echo
   echo "sound_buttons=$(grep -c 'id="sound"' web/index.html || true)"
   echo "clear_buttons=$(grep -c 'id="clear"' web/index.html || true)"
-  echo "signin_markers=$(grep -c 'deskSignIn' web/app.js || true)"
-  ls -l data/desk-code.txt
+  echo "account_buttons=$(grep -c 'id="account"' web/index.html || true)"
+  echo "signout_buttons=$(grep -c 'id="signout"' web/index.html || true)"
+  echo "desk_code_file=$([ -e data/desk-code.txt ] && echo present || echo absent)"
   ;;
 *)
   echo "usage: $0 stage|install" >&2
