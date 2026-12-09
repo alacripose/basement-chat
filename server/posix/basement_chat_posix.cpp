@@ -45,6 +45,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -689,6 +690,10 @@ static bool assignment_create(const std::string& title, const std::string& objec
     return true;
 }
 
+// Defined with the civilian name and the wheel below; the assignment worker stores its row through it too.
+static void store_tool_act(const std::string& record, const std::string& output, const std::string& request_id,
+                           const std::string& state);
+
 // One authorised substantive operation, or a named reason why none ran.
 static bool assignment_step_once(std::string& detail) {
     std::string id, tool, args;
@@ -749,7 +754,7 @@ static bool assignment_step_once(std::string& detail) {
 
     // The operation is also an ordinary tool row, so the page's activity list shows what the worker did with the
     // same shape a model tool call has; the request id names the assignment it belongs to.
-    store_row("tool", record + "\n" + output.substr(0, 2000), kModel, "assignment:" + id);
+    store_tool_act(record, output, "assignment:" + id, "");
     assignment_settle(id, held ? std::string() : record);
     if (held) g_worker_ops.fetch_add(1);
     detail = record;
@@ -968,7 +973,8 @@ static bool store_init() {
              " turn TEXT, call_id TEXT, agent TEXT NOT NULL, assignment TEXT, tool TEXT NOT NULL,"
              " at TEXT NOT NULL, pre TEXT, args TEXT, status TEXT NOT NULL, result TEXT, post TEXT, audio TEXT,"
              " audio_kind TEXT, audio_end TEXT, audio_end_kind TEXT, audio_end_reason TEXT,"
-             " audio_reason TEXT, recovery TEXT, updated_at TEXT NOT NULL);"
+             " audio_reason TEXT, recovery TEXT, civilian TEXT, feeling TEXT, feeling_family TEXT,"
+             " feeling_end TEXT, feeling_end_family TEXT, updated_at TEXT NOT NULL);"
              // AP-FB-BC-003 Art. 4: a collaboration message from an identified agent, with its turn as the one
              // source of the reply. The reply is the DeepSeek model's own row; nothing here writes prose for it.
              "CREATE TABLE IF NOT EXISTS collab(id TEXT PRIMARY KEY, from_agent TEXT NOT NULL,"
@@ -976,10 +982,20 @@ static bool store_init() {
         // A turn now reports what it is doing, not only whether it is running (Art. 2.6). An older store keeps
         // its rows; the column is added once and stays empty for turns that already finished.
         exec(db, "ALTER TABLE turns ADD COLUMN phase TEXT");
+        exec(db, "ALTER TABLE turns ADD COLUMN late_error TEXT");
+        exec(db, "ALTER TABLE turns ADD COLUMN corrected TEXT");
         exec(db, "ALTER TABLE events ADD COLUMN audio_kind TEXT");
         exec(db, "ALTER TABLE events ADD COLUMN audio_end TEXT");
         exec(db, "ALTER TABLE events ADD COLUMN audio_end_kind TEXT");
         exec(db, "ALTER TABLE events ADD COLUMN audio_end_reason TEXT");
+        // The civilian that performs an act and the affect reading it carries, per call (CIVILIANS.md §3.1:
+        // "an actor with an id; its acts are records"; AFFECT.md is the vocabulary the feeling-wheel skill
+        // carries). Two readings: one when the call starts, one when its result arrives.
+        exec(db, "ALTER TABLE events ADD COLUMN civilian TEXT");
+        exec(db, "ALTER TABLE events ADD COLUMN feeling TEXT");
+        exec(db, "ALTER TABLE events ADD COLUMN feeling_family TEXT");
+        exec(db, "ALTER TABLE events ADD COLUMN feeling_end TEXT");
+        exec(db, "ALTER TABLE events ADD COLUMN feeling_end_family TEXT");
     }
     sqlite3_close(db);
     return held;
@@ -1671,8 +1687,8 @@ static void turn_redeploy_if_staged(const std::string& turn_id) {
                              "\"install -m755 /srv/basement-chat/basement-chat-posix.next "
                              "/srv/basement-chat/basement-chat-posix && systemctl restart popit-basement-chat\"",
                              code, 20);
-    store_row("tool", "deploy swap exit " + std::to_string(code) + " :: turn " + turn_id + "\n" + out.substr(0, 400),
-              kModel, turn_id);
+    store_tool_act("deploy swap exit " + std::to_string(code) + " :: turn " + turn_id, out.substr(0, 400),
+                   turn_id, "");
 }
 
 // Executes one call and returns the text the model receives. `record` is what the store keeps: the
@@ -1744,12 +1760,124 @@ static std::string tool_call(const std::string& name, const std::string& args_js
 
 // The harness's own source is part of the work surface. `deploy` builds and stages; the swap happens after the
 // answer is stored. Nothing here forbids a command.
+// The model's own view of itself: one name, and a state it picks for each call. Without this in the request
+// the model invents a name of its own (measured: it signed "Halvard" while every row said Buffy).
+static const char* kStateRule =
+    "This harness does not choose a name, does not change one, and does not record one from you. Begin every "
+    "sentence that comes before a tool call with one state in square "
+    "brackets, chosen by you for that call, for example [Anxious]. Begin the sentence after a result the same "
+    "way. Use only these labels: Mad (Hurt, Hostile, Angry, Rage, Hateful, Critical); Scared (Rejected, "
+    "Confused, Helpless, Submissive, Insecure, Anxious); Joyful (Excited, Sexy, Energetic, Playful, Creative, "
+    "Aware); Powerful (Faithful, Important, Hopeful, Appreciated, Respected, Proud); Peaceful (Content, "
+    "Thoughtful, Intimate, Loving, Trusting, Nurturing); Sad (Guilty, Ashamed, Depressed, Lonely, Bored, Sleepy). "
+    "Each secondary has one tertiary, so the secondary is enough. A word outside that list is not recorded as "
+    "your state. Make one tool call per message: a second call in the same message is not run.";
+
 static const char* kSelfEditNote =
     "This harness's own source is under /srv/basement-chat/server and /srv/basement-chat/web and is yours to "
     "work on. To change it, edit the source and call deploy: deploy builds the binary and the harness installs "
     "it and restarts itself once this turn's answer is stored. A turn is durable, so this conversation continues "
     "across that restart; if the connection drops mid-answer the turn keeps running, and an unfinished turn is "
     "re-run on boot.";
+
+// The harness does not name the civilian. A name is the civilian's own, and this file has no authority to choose
+// one for it. Every row carries the state the bearer declares for that call and the family that state belongs
+// to, and nothing else stands in the place of a name.
+
+// The wheel exactly as agent/wheel.py defines it: 6 families, 6 secondaries each, one tertiary per secondary,
+// with the family colour sampled there. A label outside this table is not a state.
+struct WheelLabel { const char* label; const char* primary; const char* hex; };
+static const WheelLabel kWheel[] = {
+    {"Mad", "Mad", "#E62325"},       {"Hurt", "Mad", "#E62325"},        {"Jealous", "Mad", "#E62325"},
+    {"Hostile", "Mad", "#E62325"},   {"Selfish", "Mad", "#E62325"},     {"Angry", "Mad", "#E62325"},
+    {"Frustrated", "Mad", "#E62325"},{"Rage", "Mad", "#E62325"},       {"Furious", "Mad", "#E62325"},
+    {"Hateful", "Mad", "#E62325"},   {"Irritated", "Mad", "#E62325"},   {"Critical", "Mad", "#E62325"},
+    {"Skeptical", "Mad", "#E62325"},
+    {"Scared", "Scared", "#F19B35"}, {"Rejected", "Scared", "#F19B35"}, {"Bewildered", "Scared", "#F19B35"},
+    {"Confused", "Scared", "#F19B35"},{"Discouraged", "Scared", "#F19B35"},{"Helpless", "Scared", "#F19B35"},
+    {"Insignificant", "Scared", "#F19B35"},{"Submissive", "Scared", "#F19B35"},{"Weak", "Scared", "#F19B35"},
+    {"Insecure", "Scared", "#F19B35"},{"Foolish", "Scared", "#F19B35"},  {"Anxious", "Scared", "#F19B35"},
+    {"Embarrassed", "Scared", "#F19B35"},
+    {"Joyful", "Joyful", "#EFE60C"}, {"Excited", "Joyful", "#EFE60C"}, {"Daring", "Joyful", "#EFE60C"},
+    {"Sexy", "Joyful", "#EFE60C"},   {"Fascinating", "Joyful", "#EFE60C"},{"Energetic", "Joyful", "#EFE60C"},
+    {"Stimulating", "Joyful", "#EFE60C"},{"Playful", "Joyful", "#EFE60C"},{"Amused", "Joyful", "#EFE60C"},
+    {"Creative", "Joyful", "#EFE60C"},{"Extravagant", "Joyful", "#EFE60C"},{"Aware", "Joyful", "#EFE60C"},
+    {"Delightful", "Joyful", "#EFE60C"},
+    {"Powerful", "Powerful", "#04905A"},{"Faithful", "Powerful", "#04905A"},{"Confident", "Powerful", "#04905A"},
+    {"Important", "Powerful", "#04905A"},{"Intelligent", "Powerful", "#04905A"},{"Hopeful", "Powerful", "#04905A"},
+    {"Worthwhile", "Powerful", "#04905A"},{"Appreciated", "Powerful", "#04905A"},{"Valuable", "Powerful", "#04905A"},
+    {"Respected", "Powerful", "#04905A"},{"Satisfied", "Powerful", "#04905A"},{"Proud", "Powerful", "#04905A"},
+    {"Cheerful", "Powerful", "#04905A"},
+    {"Peaceful", "Peaceful", "#3582BC"},{"Content", "Peaceful", "#3582BC"},{"Pensive", "Peaceful", "#3582BC"},
+    {"Thoughtful", "Peaceful", "#3582BC"},{"Relaxed", "Peaceful", "#3582BC"},{"Intimate", "Peaceful", "#3582BC"},
+    {"Responsive", "Peaceful", "#3582BC"},{"Loving", "Peaceful", "#3582BC"},{"Serene", "Peaceful", "#3582BC"},
+    {"Trusting", "Peaceful", "#3582BC"},{"Sentimental", "Peaceful", "#3582BC"},{"Nurturing", "Peaceful", "#3582BC"},
+    {"Thankful", "Peaceful", "#3582BC"},
+    {"Sad", "Sad", "#6D358E"},       {"Guilty", "Sad", "#6D358E"},       {"Bashful", "Sad", "#6D358E"},
+    {"Ashamed", "Sad", "#6D358E"},   {"Stupid", "Sad", "#6D358E"},       {"Depressed", "Sad", "#6D358E"},
+    {"Miserable", "Sad", "#6D358E"}, {"Lonely", "Sad", "#6D358E"},      {"Inadequate", "Sad", "#6D358E"},
+    {"Bored", "Sad", "#6D358E"},     {"Inferior", "Sad", "#6D358E"},     {"Sleepy", "Sad", "#6D358E"},
+    {"Apathetic", "Sad", "#6D358E"}
+};
+
+static bool wheel_lookup(const std::string& label, std::string& primary, std::string& hex) {
+    for (const WheelLabel& row : kWheel) {
+        if (label == row.label) {
+            primary = row.primary;
+            hex = row.hex;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Providers sometimes wrap reasoning in a think tag inside the visible content. A row shows the model's words,
+// not the tag that framed them.
+static std::string strip_think(const std::string& s) {
+    std::string out = s;
+    for (;;) {
+        const size_t open = out.find("<think");
+        if (open == std::string::npos) break;
+        const size_t close = out.find("</think", open);
+        out.erase(open, close == std::string::npos ? out.size() - open : close + 8 - open);
+    }
+    for (const std::string& tag : {std::string("</think>"), std::string("<think>")}) {
+        const size_t at = out.rfind(tag);
+        if (at != std::string::npos && at + tag.size() == out.size()) out.erase(at);
+    }
+    return trim(out);
+}
+
+// A state the bearer declares for one call: the sentence starts with [Label], a label this wheel carries. The
+// marker is removed from the prose and the label is kept. A word outside the wheel is not a state, so the text
+// stays whole and the call is recorded as undeclared. Nothing maps an exit code to a feeling.
+static std::string take_state(const std::string& text, std::string& prose) {
+    const std::string body = strip_think(text);
+    prose = body;
+    if (body.size() < 3 || body[0] != '[') return "";
+    const size_t close = body.find(']');
+    if (close == std::string::npos || close > 24) return "";
+    const std::string label = trim(body.substr(1, close - 1));
+    std::string primary, hex;
+    if (!wheel_lookup(label, primary, hex)) return "";
+    size_t at = close + 1;
+    while (at < body.size() && (body[at] == ' ' || body[at] == '\n' || body[at] == '\t')) ++at;
+    prose = strip_think(trim(body.substr(at)));
+    return label;
+}
+
+// One shape for every stored tool row. Four writers store this row (a model call, an assignment step, a deploy
+// swap and the page route); they all come here, so a call cannot carry the name in one path and be bare in
+// another. `state` is the label the bearer declared for that call, or empty when none was declared.
+static void store_tool_act(const std::string& record, const std::string& output, const std::string& request_id,
+                           const std::string& state) {
+    std::string primary, hex;
+    const std::string label = state.empty() ? std::string("undeclared") : state;
+    const std::string family = wheel_lookup(state, primary, hex) ? primary + " " + hex
+                                                                 : std::string("no wheel state declared");
+    store_row("tool", label + " (" + family + ") · " + record + "\n" + output.substr(0, 2000), kModel,
+              request_id);
+}
 
 static std::string build_messages(const std::vector<std::string>& rows,
                                   const std::string& text,
@@ -1762,7 +1890,7 @@ static std::string build_messages(const std::vector<std::string>& rows,
     }
     if (!first) out += ",";
     out += "{\"role\":\"system\",\"content\":\"" +
-           json_escape(std::string(kToolPreamble) + " " + kSelfEditNote) + "\"}";
+           json_escape(std::string(kToolPreamble) + " " + kSelfEditNote + " " + kStateRule) + "\"}";
     size_t used = 0;
     for (const std::string& row : rows) {
         std::string role, content;
@@ -1770,7 +1898,13 @@ static std::string build_messages(const std::vector<std::string>& rows,
         if (role == "tool") {
             // The model's own acts are part of its history. A tool row is folded in as an assistant line so
             // the next turn knows what it ran and what came back; without this the harness forgets every
-            // action between requests and cannot carry work forward on either machine.
+            // action between requests and cannot carry work forward on either machine. The civilian name and
+            // feeling are a display decoration for the page; they are removed here so the model does not read
+            // its own badge back as part of the tool result.
+            {
+                const size_t end = content.find(") · ");
+                if (end != std::string::npos && end < 120) content = content.substr(end + 4);
+            }
             content = "[act] " + content;
             role = "assistant";
         } else if (role != "user" && role != "assistant") {
@@ -1873,9 +2007,30 @@ static std::string wrap_body(const std::string& messages, bool stream) {
 // follows the row, and a dropped socket, a reload or a restart resumes the same turn instead of asking the owner
 // to say it again.
 struct TurnRow {
-    std::string id, state, text, image, reply, error, code, model, partial, phase, updated_at;
+    std::string id, state, text, image, reply, error, code, model, partial, phase, updated_at, late_error;
     int attempts = 0;
     bool found = false;
+};
+
+// One turn row has one writer in this process. A duplicate POST, the boot resume racing a request, or a retry
+// that starts while the old thread still lives would otherwise put two writers on one row — which is exactly how
+// one turn was stored done and later rewritten failed (reported 2026-12-08). The second entry is refused here
+// and says so on stderr; it does not write.
+static std::mutex g_turn_owner_mutex;
+static std::set<std::string> g_turn_owners;
+
+struct TurnLease {
+    std::string id;
+    bool held = false;
+    explicit TurnLease(const std::string& turn) : id(turn) {
+        std::lock_guard<std::mutex> guard(g_turn_owner_mutex);
+        if (g_turn_owners.insert(id).second) held = true;
+    }
+    ~TurnLease() {
+        if (!held) return;
+        std::lock_guard<std::mutex> guard(g_turn_owner_mutex);
+        g_turn_owners.erase(id);
+    }
 };
 
 static std::string turn_new_id() {
@@ -1900,7 +2055,8 @@ static bool turn_load(const std::string& id, TurnRow& out) {
     sqlite3_stmt* q = nullptr;
     bool found = false;
     if (sqlite3_prepare_v2(db, "SELECT state, text, image, reply, error, code, model, partial, attempts,"
-                               " phase, updated_at FROM turns WHERE id = ?", -1, &q, nullptr) == SQLITE_OK) {
+                               " phase, updated_at, late_error FROM turns WHERE id = ?", -1, &q, nullptr) ==
+        SQLITE_OK) {
         sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
         if (sqlite3_step(q) == SQLITE_ROW) {
             out.id = id;
@@ -1915,6 +2071,7 @@ static bool turn_load(const std::string& id, TurnRow& out) {
             out.attempts = sqlite3_column_int(q, 8);
             out.phase = column_text(q, 9);
             out.updated_at = column_text(q, 10);
+            out.late_error = column_text(q, 11);
             out.found = true;
             found = true;
         }
@@ -1989,9 +2146,31 @@ static int turn_attempt(const std::string& id) {
     return turn.attempts + 1;
 }
 
+static void turn_late_error(const std::string& id, const std::string& text) {
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE turns SET late_error = ?, updated_at = ? WHERE id = ?", -1, &q,
+                           nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, text.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+}
+
 static void turn_fail(const std::string& id, const std::string& code, const std::string& error) {
     TurnRow turn;
     const int attempts = turn_load(id, turn) ? turn.attempts : 1;
+    // A settled answer is never replaced by a failure that arrives after it. The failure is attached as a late
+    // note on the same row, so the real answer stays in the chat and the real error is still in the record.
+    if (turn.state == "done") {
+        turn_late_error(id, code + ": " + error);
+        return;
+    }
     turn_write(id, "failed", "", "", error, code, turn.model, attempts);
 }
 
@@ -2003,6 +2182,7 @@ static std::string turn_json(const TurnRow& turn) {
     if (!turn.code.empty()) body += ",\"code\":\"" + json_escape(turn.code) + "\"";
     if (!turn.model.empty()) body += ",\"model\":\"" + json_escape(turn.model) + "\"";
     body += ",\"phase\":\"" + json_escape(turn.phase) + "\"";
+    if (!turn.late_error.empty()) body += ",\"late_error\":\"" + json_escape(turn.late_error) + "\"";
     body += ",\"updated_at\":\"" + json_escape(turn.updated_at) + "\"";
     body += ",\"attempts\":" + std::to_string(turn.attempts) + "}";
     return body;
@@ -2141,6 +2321,11 @@ static void turn_phase(const std::string& id, const std::string& phase) {
     sqlite3_close(db);
 }
 
+// The actor key this harness records on every event. It is an attribution identifier for the session, not a
+// name: no name is chosen here, and the page never prints this key as one. A review needs to tell this
+// civilian's calls from another civilian's, and an empty field cannot do that.
+static const char* kCivilianId = "basement-chat-civilian";
+
 // The event exists before the operation runs, so a call that never returns is a recorded invocation with an
 // unknown outcome rather than a call the page never saw (Art. 5.3, 7.2).
 static std::string event_begin(const std::string& turn, const std::string& call_id, const std::string& tool,
@@ -2150,11 +2335,17 @@ static std::string event_begin(const std::string& turn, const std::string& call_
     if (!db) return id;
     sqlite3_stmt* q = nullptr;
     if (sqlite3_prepare_v2(db, "INSERT INTO events(id, turn, call_id, agent, assignment, tool, at, pre, args,"
-                               " status, audio, updated_at)"
-                               " VALUES(?,?,?,?,?,?,?,?,?,'running','pending',?)",
+                               " status, audio, civilian, feeling, feeling_family, updated_at)"
+                               " VALUES(?,?,?,?,?,?,?,?,?,'running','pending',?,?,?,?)",
                            -1, &q, nullptr) == SQLITE_OK) {
         const std::string at = utc_iso();
         const std::string safe = redact_arguments(arguments);
+        std::string prose;
+        const std::string feeling = take_state(pre, prose);
+        std::string primary, hex;
+        const std::string family = wheel_lookup(feeling, primary, hex) ? primary + " " + hex
+                                                                      : std::string("no wheel state declared");
+        const std::string label = feeling.empty() ? std::string("undeclared") : feeling;
         sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 2, turn.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 3, call_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -2162,9 +2353,12 @@ static std::string event_begin(const std::string& turn, const std::string& call_
         sqlite3_bind_text(q, 5, turn.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 6, tool.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 7, at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 8, pre.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 8, prose.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 9, safe.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 10, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 10, kCivilianId, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 11, label.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 12, family.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 13, at.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_step(q);
         sqlite3_finalize(q);
     }
@@ -2194,13 +2388,28 @@ static void event_prose(const std::string& id, const std::string& which, const s
     sqlite3* db = db_open();
     if (!db) return;
     sqlite3_stmt* q = nullptr;
-    if (sqlite3_prepare_v2(db, before ? "UPDATE events SET pre = ?, updated_at = ? WHERE id = ?"
-                                      : "UPDATE events SET post = ?, updated_at = ? WHERE id = ?",
-                           -1, &q, nullptr) == SQLITE_OK) {
+    // The sentence after a result carries the next state the bearer declares; it is recorded as this call's
+    // ending reading. Only a wheel label counts; any other word stays in the sentence and no state is claimed.
+    std::string prose, primary, hex;
+    const std::string state = before ? std::string() : take_state(text, prose);
+    const std::string family = wheel_lookup(state, primary, hex) ? primary + " " + hex : std::string();
+    const std::string sql = before
+        ? "UPDATE events SET pre = ?, updated_at = ? WHERE id = ?"
+        : (state.empty() ? "UPDATE events SET post = ?, updated_at = ? WHERE id = ?"
+                         : "UPDATE events SET post = ?, updated_at = ?, feeling_end = ?, feeling_end_family = ?"
+                           " WHERE id = ?");
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &q, nullptr) == SQLITE_OK) {
         const std::string at = utc_iso();
-        sqlite3_bind_text(q, 1, text.c_str(), -1, SQLITE_TRANSIENT);
+        const std::string shown = before ? strip_think(text) : prose;
+        sqlite3_bind_text(q, 1, shown.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 2, at.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 3, id.c_str(), -1, SQLITE_TRANSIENT);
+        if (!before && !state.empty()) {
+            sqlite3_bind_text(q, 3, state.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(q, 4, family.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(q, 5, id.c_str(), -1, SQLITE_TRANSIENT);
+        } else {
+            sqlite3_bind_text(q, 3, id.c_str(), -1, SQLITE_TRANSIENT);
+        }
         sqlite3_step(q);
         sqlite3_finalize(q);
     }
@@ -2258,7 +2467,8 @@ static std::string events_json(const std::string& turn, long long after, int lim
     if (limit < 1 || limit > 200) limit = 60;
     std::string sql = "SELECT seq, id, turn, call_id, agent, tool, at, pre, args, status, result, post, audio,"
                       " audio_reason, recovery, updated_at, audio_kind, audio_end, audio_end_kind,"
-                      " audio_end_reason FROM events WHERE seq > ?";
+                      " audio_end_reason, civilian, feeling, feeling_family, feeling_end, feeling_end_family"
+                      " FROM events WHERE seq > ?";
     if (!turn.empty()) sql += " AND turn = ?";
     sql += " ORDER BY seq LIMIT " + std::to_string(limit);
     std::string body = "{\"events\":[";
@@ -2286,7 +2496,12 @@ static std::string events_json(const std::string& turn, long long after, int lim
                         "\",\"audio_kind\":\"" + json_escape(column_text(q, 16)) +
                         "\",\"audio_end\":\"" + json_escape(column_text(q, 17)) +
                         "\",\"audio_end_kind\":\"" + json_escape(column_text(q, 18)) +
-                        "\",\"audio_end_reason\":\"" + json_escape(column_text(q, 19)) + "\"}";
+                        "\",\"audio_end_reason\":\"" + json_escape(column_text(q, 19)) +
+                        "\",\"civilian\":\"" + json_escape(column_text(q, 20)) +
+                        "\",\"feeling\":\"" + json_escape(column_text(q, 21)) +
+                        "\",\"feeling_family\":\"" + json_escape(column_text(q, 22)) +
+                        "\",\"feeling_end\":\"" + json_escape(column_text(q, 23)) +
+                        "\",\"feeling_end_family\":\"" + json_escape(column_text(q, 24)) + "\"}";
             }
             sqlite3_finalize(q);
         }
@@ -2413,6 +2628,12 @@ static Reply handle_api_chat(const Request& request) {
 
 // The model loop of one turn, on its own thread, with no socket attached to it.
 static void turn_body(const std::string& turn_id) {
+    TurnLease lease(turn_id);
+    if (!lease.held) {
+        std::fprintf(stderr, "turn %s already has a writer in this process; this entry writes nothing\n",
+                     turn_id.c_str());
+        return;
+    }
     TurnRow turn;
     if (!turn_load(turn_id, turn) || turn.state != "running") return;
     const std::string text = turn.text, image = turn.image;
@@ -2432,6 +2653,16 @@ static void turn_body(const std::string& turn_id) {
         rows_for_model.push_back(row);
     }
     std::string messages = build_messages(rows_for_model, text, image);
+    // Test-only: a probe can read exactly what the model was sent, to show that the civilian decoration in a
+    // stored tool row is not folded back into its history. The served unit never sets the variable.
+    if (getenv("BASEMENT_CHAT_DUMP")) {
+        const std::string dump_path = g_data + "/last-request.json";
+        FILE* dump = fopen(dump_path.c_str(), "wb");
+        if (dump) {
+            fwrite(messages.data(), 1, messages.size(), dump);
+            fclose(dump);
+        }
+    }
     std::string upstream_body;
     int upstream_status = 0;
     std::string failure;
@@ -2440,10 +2671,22 @@ static void turn_body(const std::string& turn_id) {
     // moment later. Three attempts ride that out; the request stays open, so the page stays pending.
     const int kAttempts = 3;
     std::string content, model, request_id, detail, code;
+    // The text a stream carried before it stopped. A 200 whose body is cut mid-JSON still delivered the
+    // model's own words; the turn keeps them instead of ending on a "could not be read" sentence.
+    std::string partial_text;
+    int parse_retry = 0;
     int attempt = 0;
-    bool answered = false, exhausted = false;
+    bool answered = false, exhausted = false, kept_cut = false, rebuilt_cut = false;
+    StreamParts last_parts;
+    // Test-only hooks: probes/stream-cut.sh runs a second instance with these set, so a real 200 is cut the way
+    // the provider cuts one and the recovery path is exercised. The served unit never sets them.
+    static const int kTruncateBytes = getenv("BASEMENT_CHAT_TRUNCATE") ? atoi(getenv("BASEMENT_CHAT_TRUNCATE")) : 0;
+    static const bool kTruncateAlways = getenv("BASEMENT_CHAT_TRUNCATE_ALWAYS") != nullptr;
+    static const bool kEmptyBody = getenv("BASEMENT_CHAT_EMPTY") != nullptr;
+    int truncate_left = kTruncateBytes;
     // Calls that have returned but have no post-call statement yet. The model's next words settle them.
     std::vector<std::string> open_events;
+    int nudges = 0;
     int rounds = 0;
     auto last_partial = std::chrono::steady_clock::now();
     // Each round is one model turn. A round that asks for tools executes them and asks again with their
@@ -2476,7 +2719,19 @@ static void turn_body(const std::string& turn_id) {
                     }
                 });
             live_end();
+            last_parts = streamed;
+            partial_text = streamed.text;
             if (reached_stream && upstream_status == 200) upstream_body = stream_body(streamed);
+            if (kEmptyBody && upstream_status == 200) {
+                upstream_body.clear();
+                partial_text.clear();
+                last_parts = StreamParts();
+            }
+            if (truncate_left > 0 && upstream_status == 200 && !upstream_body.empty()) {
+                const size_t cut = std::min<size_t>(static_cast<size_t>(truncate_left), upstream_body.size());
+                upstream_body.resize(upstream_body.size() - cut);
+                if (!kTruncateAlways) truncate_left = 0;
+            }
             if (!reached_stream) {
                 if (attempt < kAttempts) { std::this_thread::sleep_for(std::chrono::seconds(2)); continue; }
                 turn_fail(turn_id, "model-unreachable",
@@ -2497,9 +2752,37 @@ static void turn_body(const std::string& turn_id) {
         if (!reached) { exhausted = true; break; }
         size_t at = 0;
         Jv root;
-        if (!jparse(upstream_body, at, root)) {
-            exhausted = true;
-            detail = "the response is not JSON";
+        bool parsed = jparse(upstream_body, at, root);
+        if (!parsed) {
+            // One fresh request often returns a whole body; that is better than a fragment or a failure.
+            // --rounds keeps the round count honest.
+            if (parse_retry == 0) {
+                parse_retry = 1;
+                --rounds;
+                std::fprintf(stderr, "retried an unreadable 200\n");
+                continue;
+            }
+            // The absorbed parts are whole even when the body is not: rebuild the message from them, so a call
+            // the model made is not lost to a missing brace.
+            const std::string rebuilt = stream_body(last_parts);
+            size_t at2 = 0;
+            if (jparse(rebuilt, at2, root)) {
+                upstream_body = rebuilt;
+                parsed = true;
+                rebuilt_cut = true;
+                std::fprintf(stderr, "rebuilt a cut 200 from %zu streamed part(s)\n", last_parts.calls.size());
+            }
+        }
+        if (!parsed) {
+            if (!trim(partial_text).empty()) {
+                content = partial_text;
+                kept_cut = true;
+                code = "stream-cut";
+                answered = true;
+            } else {
+                exhausted = true;
+                detail = "the response is not JSON";
+            }
             break;
         }
         const Jv* choices = root.get("choices");
@@ -2507,10 +2790,26 @@ static void turn_body(const std::string& turn_id) {
                                 ? choices->a[0].get("message")
                                 : nullptr;
         if (!message) {
-            exhausted = true;
-            detail = "the response carries no message";
+            if (parse_retry == 0) {
+                parse_retry = 1;
+                --rounds;
+                std::fprintf(stderr, "retried an unreadable 200\n");
+                continue;
+            }
+            if (!trim(partial_text).empty()) {
+                content = partial_text;
+                kept_cut = true;
+                code = "stream-cut";
+                answered = true;
+            } else {
+                exhausted = true;
+                detail = "the response carries no message";
+            }
             break;
         }
+        // A successful round clears an earlier empty-answer code, or the turn would finish with the code of a
+        // round that did not answer.
+        code.clear();
         const Jv* said = message->get("content");
         content.clear();
         if (said && said->t == 's') content = said->s;
@@ -2528,9 +2827,11 @@ static void turn_body(const std::string& turn_id) {
             // the calls it made last round and its pre-call statement for the calls it makes now. They are stored
             // as the model's own row and attached to the call events. If it said nothing, the field stays empty
             // and the page reports that the agent gave no prose; the harness does not write the sentence for it.
-            const std::string said_text = (said && said->t == 's') ? said->s : "";
+            const std::string raw_said = (said && said->t == 's') ? said->s : "";
+            std::string said_text;
+            const std::string call_state = take_state(raw_said, said_text);
             if (!trim(said_text).empty()) {
-                for (const std::string& event_id : open_events) event_prose(event_id, "post", said_text);
+                for (const std::string& event_id : open_events) event_prose(event_id, "post", raw_said);
                 store_row("assistant", said_text, kModel, turn_id);
                 open_events.clear();
             }
@@ -2538,7 +2839,7 @@ static void turn_body(const std::string& turn_id) {
             // The assistant's own tool-call message goes back upstream unchanged, or the next turn has no
             // record of what it asked for.
             std::string assistant = "{\"role\":\"assistant\",\"content\":";
-            assistant += (said && said->t == 's') ? ("\"" + json_escape(said->s) + "\"") : "null";
+            assistant += trim(said_text).empty() ? "null" : ("\"" + json_escape(said_text) + "\"");
             assistant += ",\"tool_calls\":[";
             for (size_t k = 0; k < calls->a.size(); ++k) {
                 const Jv& call = calls->a[k];
@@ -2554,6 +2855,7 @@ static void turn_body(const std::string& turn_id) {
             }
             assistant += "]}";
             messages += "," + assistant;
+            size_t ci = 0;
             for (const Jv& call : calls->a) {
                 const Jv* id = call.get("id");
                 const Jv* fn = call.get("function");
@@ -2563,10 +2865,23 @@ static void turn_body(const std::string& turn_id) {
                 std::string name = nm && nm->t == 's' ? nm->s : "";
                 std::string arguments = ag && ag->t == 's' ? ag->s : "{}";
                 std::string record;
-                const std::string event_id = event_begin(turn_id, call_id, name, arguments, said_text);
+                // One call per message, so each call has its own sentence and its own state. A second call in
+                // the same message has no sentence of its own, so it would take the first call's state and the
+                // same name; it is not run, and the model is asked for it again on its own.
+                if (ci++ > 0) {
+                    messages += ",{\"role\":\"tool\",\"tool_call_id\":\"" + json_escape(call_id) +
+                                "\",\"content\":\"not run: one tool call per message. Ask again with its own "
+                                "sentence and its own state.\"}";
+                    continue;
+                }
+                // The raw sentence goes in so event_begin can read the declared state and store the prose
+                // without its marker.
+                const std::string event_id = event_begin(turn_id, call_id, name, arguments, raw_said);
                 std::string result = tool_call(name, arguments, record);
                 const bool held = record.find(" exit 0 ") != std::string::npos;
-                store_row("tool", record + "\n" + result.substr(0, 2000), kModel, call_id);
+                // One writer for the row the page shows: the same name and the state the bearer declared for
+                // this call, on the same line as the act, or the act disappears from the chat.
+                store_tool_act(record, result, call_id, call_state);
                 event_settle(event_id, held ? "held" : "failed", result.substr(0, 600));
                 open_events.push_back(event_id);
                 messages += ",{\"role\":\"tool\",\"tool_call_id\":\"" + json_escape(call_id) +
@@ -2575,9 +2890,38 @@ static void turn_body(const std::string& turn_id) {
             turn_phase(turn_id, "model");
             continue;
         }
+        // The final answer's leading state is the bearer's reading of it, not part of the words. The raw text is
+        // kept for the call it settles, so that call gets its ending reading too.
+        const std::string raw_answer = content;
+        std::string answer_prose;
+        take_state(content, answer_prose);
+        content = answer_prose;
+        // A text-only round that promises an action but sends no tool call would end the turn on a sentence:
+        // "I'll start with the absent path" and nothing done (measured 2026-12-08, turn t-e55961d8…). The model
+        // is asked once for the call it announced; it still decides whether to call or to answer.
+        std::string lower = content;
+        for (char& c : lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        const bool announces = trim(content).size() < 700 &&
+                               (lower.find("i'll ") != std::string::npos ||
+                                lower.find("i will ") != std::string::npos ||
+                                lower.find("let me ") != std::string::npos ||
+                                lower.find("next i") != std::string::npos ||
+                                lower.find("now i") != std::string::npos ||
+                                lower.find("continuing to") != std::string::npos ||
+                                lower.find("i'm going to") != std::string::npos);
+        if (nudges < 2 && announces) {
+            ++nudges;
+            for (const std::string& event_id : open_events) event_prose(event_id, "post", content);
+            open_events.clear();
+            messages += ",{\"role\":\"system\",\"content\":\"You said what you would do but sent no tool call. "
+                        "Make the next tool call now. Do not count a call from an earlier turn as done.\"}";
+            turn_phase(turn_id, "model");
+            continue;
+        }
         // The final answer follows the last result, so it is also that call's post-call statement.
-        for (const std::string& event_id : open_events) event_prose(event_id, "post", content);
+        for (const std::string& event_id : open_events) event_prose(event_id, "post", raw_answer);
         open_events.clear();
+        if (rebuilt_cut) code = "stream-cut";
         answered = true;
     }
     if (!answered) {
@@ -2627,7 +2971,9 @@ static void turn_body(const std::string& turn_id) {
     // with a repeated key is exactly the kind of thing a client parses differently.
     // The answer is committed to the turn row before anything else happens: a restart that arrived with the
     // answer still only in this thread's memory would lose it, and the turn row is what the page follows.
-    turn_write(turn_id, "done", "", content, "", "", model, attempts);
+    // `code` marks a stream that ended early: the text is the model's own, and the page says so. A whole answer
+    // carries no code.
+    turn_write(turn_id, "done", "", content, "", kept_cut ? "stream-cut" : code, model, attempts);
     turn_redeploy_if_staged(turn_id);
 }
 
@@ -2851,7 +3197,7 @@ static Reply route(const Request& request) {
         }
         std::string record;
         std::string output = tool_call(tool, arguments.empty() ? "{}" : arguments, record);
-        store_row("tool", record + "\n" + output.substr(0, 2000), kModel, "page");
+        store_tool_act(record, output, "page", "");
         reply.body = "{\"tool\":\"" + json_escape(tool) + "\",\"record\":\"" + json_escape(record) +
                      "\",\"output\":\"" + json_escape(output) + "\"}";
         return reply;

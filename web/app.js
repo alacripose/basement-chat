@@ -190,6 +190,10 @@ async function chime(kind) {
   return 'played';
 }
 
+// A browser test needs to ask the page what it can do with sound without inventing a turn. This is read-only and
+// plays one tone; it is not a second audio path.
+window.__basementChime = chime;
+
 function soundLabel() {
   if (!soundButton) return;
   soundButton.textContent = soundOn ? 'Sound' : 'Muted';
@@ -263,20 +267,25 @@ async function paintEvents(turn) {
   const data = await readJson(response);
   for (const event of data.events || []) {
     if (event.seq > lastEventSeq) lastEventSeq = event.seq;
-    const who = event.agent === 'basement-chat-deepseek' ? 'DeepSeek' : event.agent;
+    // The harness does not name the civilian and does not put a model name in its place. A row carries a name
+    // only when the civilian states one; otherwise it starts with the state.
+    const who = event.civilian && event.civilian !== 'basement-chat-civilian' ? event.civilian : '';
+    const lead = who ? who + ' · ' : '';
+    const feeling = event.feeling ? ' · feeling: ' + event.feeling + ' (' + (event.feeling_family || '') + ')' : '';
+    const feelingEnd = event.feeling_end ? ' · ' + event.feeling_end + ' (' + (event.feeling_end_family || '') + ')' : '';
     if (mark('pre|' + event.id) && !event.pre) {
-      systemLine(who + ' started ' + event.tool + ' without a sentence before it.', 'prose-absent', 'quiet');
+      systemLine((who ? who + ' ' : '') + 'started ' + event.tool + ' without a sentence before it.', 'prose-absent', 'quiet');
     }
     if (event.pre && mark('text|' + event.at + '|' + event.pre.slice(0, 60))) {
       bubble('assistant', event.pre, event.at, null);
     }
     if (mark('call|' + event.id)) {
-      bubble('tool', who + ' · ' + event.tool + ' · ' + actLine(event.args || ''), event.at, null);
+      bubble('tool', lead + event.tool + ' · ' + actLine(event.args || '') + feeling, event.at, null);
       chimeFor('invoke', event.id, 'invoke');
     }
     if (event.status !== 'running' && mark('settle|' + event.id)) {
       if (event.status === 'held') {
-        bubble('tool', '→ ' + actLine(event.result || 'no output'), event.at, null);
+        bubble('tool', '→ ' + actLine(event.result || 'no output') + feelingEnd, event.at, null);
         chimeFor('done', event.id, 'settle');
       } else if (event.status === 'unknown') {
         systemLine('Outcome unknown: ' + event.tool + ' — ' + (event.recovery || 'the harness has no record of how it ended'), 'unknown', 'refused');
@@ -476,6 +485,7 @@ async function sendText(text) {
   attachmentImg.removeAttribute('src');
   setBusy(true);
   let delivered = false;
+  let streamCut = false;
   const turn = turnId();
   const watching = setInterval(function () { paintEvents(turn).catch(function () {}); }, 900);
   try {
@@ -488,10 +498,18 @@ async function sendText(text) {
       modelName = row.model || modelName;
       stateLine.textContent = modelName || 'ready';
       bubble('assistant', row.reply, null, row.model);
+      streamCut = row.code === 'stream-cut';
       delivered = true;
       scroll();
     } else if (row.state === 'failed') {
-      systemLine('Refused: ' + (row.error || row.code || 'the turn failed'), row.code, 'refused');
+      // A stream that stopped after delivering part of the answer keeps the model's own words; the failure is
+      // stated once, quietly, after them. Nothing here writes a sentence for the model.
+      if (row.reply) {
+        bubble('assistant', row.reply, null, row.model);
+        systemLine('The stream ended early; that is the text that arrived.', row.code, 'quiet');
+      } else {
+        systemLine('Turn failed: ' + (row.error || row.code || 'no reason was recorded'), row.code, 'refused');
+      }
       if (row.code === 'model-key-absent') stateLine.textContent = 'no model key';
       else stateLine.textContent = modelName || 'ready';
     } else {
@@ -507,7 +525,11 @@ async function sendText(text) {
   } finally {
     clearInterval(watching);
     liveDrop();
-    if (delivered) await history().catch(function () {});
+    if (delivered) {
+      await history().catch(function () {});
+      // history() redraws the log from the stored messages, so the cut notice goes on after it, not before.
+      if (streamCut) systemLine('The stream ended early; that is the text that arrived.', 'stream-cut', 'quiet');
+    }
     setBusy(false);
     input.focus();
     if (queuedText) {
@@ -530,9 +552,16 @@ async function resumeTurn() {
     modelName = answer.model || modelName;
     stateLine.textContent = modelName || 'ready';
     bubble('assistant', answer.reply, null, answer.model);
+    const cut = answer.code === 'stream-cut';
     await history().catch(function () {});
+    if (cut) systemLine('The stream ended early; that is the text that arrived.', 'stream-cut', 'quiet');
   } else if (answer.state === 'failed') {
-    systemLine('Refused: ' + (answer.error || answer.code || 'the turn failed'), answer.code, 'refused');
+    if (answer.reply) {
+      bubble('assistant', answer.reply, null, answer.model);
+      systemLine('The stream ended early; that is the text that arrived.', answer.code, 'quiet');
+    } else {
+      systemLine('Turn failed: ' + (answer.error || answer.code || 'no reason was recorded'), answer.code, 'refused');
+    }
   }
   setBusy(false);
   if (queuedText) {
