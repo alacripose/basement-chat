@@ -1,0 +1,1 @@
+{"command": "install -m 755 /srv/basement-chat/bb.new /srv/basement-chat/basement-chat-posix; echo install_exit=$?", "timeout_ms": 60000, "cwd": "/home/alacrity/popit-driver"}
