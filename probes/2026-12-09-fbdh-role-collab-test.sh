@@ -32,11 +32,18 @@ pid=''
 cleanup() { [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 
-rm -rf "$DATA"
 mkdir -p "$DATA"
-# CI creates the certificate in $DATA; the host run copies the live one so the test uses the same TLS identity.
-if [ ! -f "$DATA/basement-chat-cert.pem" ] && [ -f "$ROOT/data/basement-chat-cert.pem" ]; then
-  cp "$ROOT/data/basement-chat-cert.pem" "$ROOT/data/basement-chat-key.pem" "$DATA/"
+# Reset the store only. The workflow creates the certificate in $BASEMENT_DATA before this probe; deleting
+# the whole directory deleted that certificate, and the server then failed with certificate-file-absent.
+rm -f "$DATA/chat.db" "$DATA/chat.db-wal" "$DATA/chat.db-shm" "$DATA/desk-code.txt" "$COOKIES"
+if [ ! -f "$DATA/basement-chat-cert.pem" ]; then
+  if [ -f "$ROOT/data/basement-chat-cert.pem" ]; then
+    cp "$ROOT/data/basement-chat-cert.pem" "$ROOT/data/basement-chat-key.pem" "$DATA/"
+  else
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1" \
+      -addext "subjectAltName=IP:127.0.0.1" \
+      -keyout "$DATA/basement-chat-key.pem" -out "$DATA/basement-chat-cert.pem" >/dev/null 2>&1
+  fi
 fi
 old=$(pgrep -f "port $PORT" | head -1 || true)
 [ -n "$old" ] && kill "$old" && sleep 1
@@ -64,14 +71,30 @@ code=$(curl -sk -o "$DATA/signup.html" -w '%{http_code}' "$B/sign-up")
 echo "signup_get_http=$code"
 check "$code" 200 "sign-up page"
 has 'Create the owner account' "$DATA/signup.html" "sign-up form"
-code=$(curl -sk -c "$COOKIES" -o "$DATA/signup-post.html" -w '%{http_code}' -X POST "$B/sign-up" \
+code=$(curl -sk -c "$COOKIES" -D "$DATA/signup.headers" -o "$DATA/signup-post.html" -w '%{http_code}' -X POST "$B/sign-up" \
   --data-urlencode "username=owner" --data-urlencode "password=$PW" --data-urlencode "confirm=$PW")
 echo "signup_post_http=$code"
 check "$code" 303 "sign-up post"
 echo "session_cookie_rows=$(grep -c 'basement_session' "$COOKIES" || true) http_only=$(grep -c '#HttpOnly_' "$COOKIES" || true)"
+has 'HttpOnly' "$DATA/signup.headers" "cookie HttpOnly"
+has 'Secure' "$DATA/signup.headers" "cookie Secure"
+has 'SameSite=Strict' "$DATA/signup.headers" "cookie SameSite=Strict"
+has 'Max-Age=2592000' "$DATA/signup.headers" "cookie expiring"
+cookie=$(awk '$6=="basement_session"{print $7}' "$COOKIES")
+plain=$(sqlite3 "$DATA/chat.db" "select count(*) from desk_sessions where token_hash='$cookie';")
+echo "cookie_value_chars=${#cookie} session_plaintext_rows=$plain"
+check "$plain" 0 "session hashed at rest"
 code=$(curl -sk -b "$COOKIES" -o /dev/null -w '%{http_code}' "$B/api/history")
 echo "signed_up_history_http=$code"
 check "$code" 200 "signed-up history"
+
+echo "== a second sign-up is closed =="
+code=$(curl -sk -o "$DATA/signup-second.html" -w '%{http_code}' -X POST "$B/sign-up" \
+  --data-urlencode "username=second" --data-urlencode "password=second-owner-pass-2026" \
+  --data-urlencode "confirm=second-owner-pass-2026")
+echo "second_signup_http=$code"
+check "$code" 403 "second sign-up"
+has 'closed' "$DATA/signup-second.html" "second sign-up page"
 
 echo "== sign-out revokes the session =="
 code=$(curl -sk -b "$COOKIES" -c "$COOKIES" -o /dev/null -w '%{http_code}' -X POST "$B/api/signout")
