@@ -17,6 +17,9 @@ const soundButton = document.getElementById('sound');
 let busy = false;
 let queuedText = '';
 let lastEventSeq = 0;
+// The newest tool call that has not returned. It is evidence for the state word: a call that is open is not the
+// same thing as a row the page stopped seeing change.
+let openEvent = null;
 let audioWarned = false;
 let lastWord = '';
 const eventMarks = new Set();
@@ -229,14 +232,26 @@ function soundNotice(status) {
   systemLine('The browser did not play the sound (' + status + '). Tap this page once, or turn Sound off so it is not a failure.', 'audio-' + status, 'quiet');
 }
 
-// A truthful state word (Art. 2.6). A turn that has not changed its row for a long time is reported as unknown
-// activity, not as working, because this page has no evidence that work is still happening.
-function turnWord(row) {
+// A truthful state word (Art. 2.6). A row that stopped changing is reported by the evidence the page holds: the
+// open call that has not returned, or the last time the row changed. It never says the state is unknown, because
+// the page does know those two facts.
+function stallWord(row) {
+  if (!row.updated_at) return 'no row change — the row has no update time';
+  const age = Math.round((Date.now() - Date.parse(row.updated_at)) / 1000);
+  return 'no row change for ' + age + 's — last update ' + new Date(row.updated_at).toLocaleTimeString();
+}
+function turnWord(row, open) {
   let word;
   if (row.state === 'running') {
     const age = row.updated_at ? (Date.now() - Date.parse(row.updated_at)) / 1000 : null;
-    if (age !== null && age > 150) word = 'state unknown — no activity for ' + Math.round(age) + 's';
-    else if (row.phase === 'tool') word = 'executing a tool';
+    if (age !== null && age > 150) {
+      if (open && open.status === 'running') {
+        const held = open.at ? Math.round((Date.now() - Date.parse(open.at)) / 1000) : Math.round(age);
+        word = 'executing a tool — no result yet (' + held + 's)';
+      } else {
+        word = stallWord(row);
+      }
+    } else if (row.phase === 'tool') word = 'executing a tool';
     else if (row.phase === 'model') word = 'generating';
     else if (row.phase === 'recovering') word = 'recovering';
     else word = 'working';
@@ -267,6 +282,8 @@ async function paintEvents(turn) {
   const data = await readJson(response);
   for (const event of data.events || []) {
     if (event.seq > lastEventSeq) lastEventSeq = event.seq;
+    if (event.status === 'running') openEvent = event;
+    else if (openEvent && event.id === openEvent.id) openEvent = null;
     // The harness does not name the civilian and does not put a model name in its place. A row carries a name
     // only when the civilian states one; otherwise it starts with the state.
     const who = event.civilian && event.civilian !== 'basement-chat-civilian' ? event.civilian : '';
@@ -445,9 +462,9 @@ async function followTurn(id) {
       acknowledged = true;
       misses = 0;
       if (row.state === 'running') {
-        stateLine.textContent = turnWord(row);
-        if (row.text) livePaint(row.text);
         await paintEvents(id).catch(function () {});
+        stateLine.textContent = turnWord(row, openEvent && openEvent.turn === row.turn ? openEvent : null);
+        if (row.text) livePaint(row.text);
         await sleep(700);
         continue;
       }

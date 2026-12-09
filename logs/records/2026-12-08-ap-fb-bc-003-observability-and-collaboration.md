@@ -58,9 +58,10 @@ Nothing in this record adopts, signs or dates the instrument for the owner.
   line; an intentional mute is stored as `off` and is not a failure.
 - The Sound button (`#sound`) turns sound on or off and keeps the choice in `localStorage`
   (`basement-chat-sound-v1`). The browser needs one gesture; the first pointer down opens the audio context.
-- `turnWord()` reports `generating`, `executing a tool`, `recovering`, `disconnected — retrying`, and
-  `state unknown — no activity for Ns` when the row has not changed for 150 s. No state is shown without
-  evidence.
+- `turnWord()` reports `generating`, `executing a tool`, `recovering`, `disconnected — retrying`. A row that
+  has not changed for 150 s is reported by its evidence: `executing a tool — no result yet (Ns)` while the
+  call is open, or `no row change for Ns — last update HH:MM:SS`. It does not claim the state is unknown.
+  No state is shown without evidence.
 - The old `tail()` poll is no longer used during a turn: the event list is the live view, and the store is
   re-read once at the end, so a call is not painted twice.
 - Service worker shell `basement-chat-v9`.
