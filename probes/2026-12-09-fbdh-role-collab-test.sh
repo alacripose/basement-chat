@@ -2,24 +2,27 @@
 # FBDH-002 gate: the owner desk session, the role guard, and a verifiable collab origin.
 # Both ends, the process, the revision and the session are printed before any result.
 set -u
-B=https://127.0.0.1:8453
-BIN=/tmp/fbdh-bb
-DATA=/tmp/fbdh-data-8446
-COOKIES=/tmp/fbdh-cookies.txt
-LOG=/tmp/fbdh-8453.log
+ROOT=${BASEMENT_ROOT:-/srv/basement-chat}
+BIN=${BASEMENT_BIN:-/tmp/fbdh-bb}
+DATA=${BASEMENT_DATA:-/tmp/fbdh-data-8446}
+COOKIES=${BASEMENT_COOKIES:-/tmp/fbdh-cookies.txt}
+LOG=${BASEMENT_LOG:-/tmp/fbdh-8453.log}
+PORT=${BASEMENT_PORT:-8453}
+B=https://127.0.0.1:$PORT
+mkdir -p "$DATA"
 ONE='The user stopped the previous response before it finished. Do not continue, finish or redo it unless the user asks.'
 TEXT='FBDH-002 origin check; no stop or continuation instruction.'
 EVIDENCE='github:alacripose/secure-shell-restore#13'
 CLIENT="curl $(curl -V | head -1 | awk '{print $1" "$2}')"
-pid=$(pgrep -f 'port 8453' | head -1 || true)
+pid=$(pgrep -f "port $PORT" | head -1 || true)
 [ -n "$pid" ] && kill "$pid" && sleep 1
 rm -f "$COOKIES" "$DATA/last-request.json" "$LOG"
-BASEMENT_CHAT_DUMP=1 setsid nohup "$BIN" --host 127.0.0.1 --port 8453 --web /srv/basement-chat/web \
-  --data "$DATA" --secret /srv/basement-chat/secret \
-  --contract /srv/basement-chat/contract/civilian-contract.md --origin https://127.0.0.1:8453 \
+BASEMENT_CHAT_DUMP=1 setsid nohup "$BIN" --host 127.0.0.1 --port "$PORT" --web "$ROOT/web" \
+  --data "$DATA" --secret "$ROOT/secret" \
+  --contract "$ROOT/contract/civilian-contract.md" --origin "$B" \
   > "$LOG" 2>&1 < /dev/null &
 sleep 3
-pid=$(pgrep -f 'port 8453' | head -1 || true)
+pid=$(pgrep -f "port $PORT" | head -1 || true)
 echo "client=$CLIENT"
 echo "server=$B"
 echo "process_pid=$pid exe_sha256=$(sha256sum /proc/$pid/exe 2>/dev/null | cut -d' ' -f1)"
