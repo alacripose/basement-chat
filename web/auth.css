@@ -1,0 +1,99 @@
+/* Account pages: sign-in, sign-up and reset. They are part of the PWA shell, so they use the same ground, ink,
+   gold and hairline values as the chat. These pages are rendered by the server, not by the chat script. */
+body.auth {
+  height: 100vh;
+  height: 100dvh;
+  overflow: auto;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 18px;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 400px;
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+  padding: 26px 22px;
+}
+
+.auth-mark {
+  width: 28px;
+  height: 28px;
+  background: var(--gold);
+  margin-bottom: 18px;
+}
+
+.auth h1 {
+  margin: 0 0 6px;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.auth-intro { margin: 0 0 16px; color: var(--muted); font-size: 14px; }
+
+.auth-error {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  font-size: 14px;
+}
+
+.auth-note {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--gold);
+  color: var(--gold);
+  font-size: 14px;
+}
+
+.auth-form { display: flex; flex-direction: column; }
+.auth-form label {
+  margin-top: 12px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.auth-form input {
+  width: 100%;
+  margin-top: 5px;
+  padding: 10px 12px;
+  background: var(--ground);
+  border: 1px solid var(--hairline);
+  color: var(--ink);
+  font: inherit;
+}
+.auth-form input:focus { outline: 1px solid var(--gold); border-color: var(--gold); }
+
+.auth-submit {
+  margin-top: 20px;
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid var(--gold);
+  background: var(--gold);
+  color: var(--gold-ink);
+  font: inherit;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+.auth-submit:hover { background: var(--gold); color: var(--gold-ink); }
+.auth-submit:focus-visible { outline: 1px solid var(--ink); outline-offset: 2px; }
+
+.auth-alt {
+  margin-top: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.auth-alt a { color: var(--gold); }
+.auth-hint { flex-basis: 100%; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.auth-hint code { font-family: var(--mono); color: var(--ink); }

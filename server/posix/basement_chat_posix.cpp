@@ -21,9 +21,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -42,6 +44,7 @@
 #include <ctime>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -169,6 +172,16 @@ static std::string utc_iso() {
     strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &parts);
     return buffer;
 }
+
+static std::string utc_iso_at(time_t when) {
+    struct tm parts {};
+    gmtime_r(&when, &parts);
+    char buffer[32];
+    strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &parts);
+    return buffer;
+}
+
+static std::string utc_iso_offset(long seconds) { return utc_iso_at(time(nullptr) + seconds); }
 
 static std::string json_error(const char* code, const std::string& detail) {
     return "{\"refused\":\"" + std::string(code) + "\",\"detail\":\"" + json_escape(detail) + "\"}";
@@ -315,14 +328,20 @@ static bool make_tls(std::string& error) {
 }
 
 // ---------------------------------------------------------------- request/response
-struct Request { std::string method, path, query, body; };
+struct Request {
+    std::string method, path, query, body;
+    std::map<std::string, std::string> headers;
+};
 struct Reply { int status = 200; std::string type = "application/json; charset=utf-8"; std::string body; bool no_store = true; std::string extra; };
 
 static const char* reason_for(int status) {
     switch (status) {
         case 200: return "OK";
+        case 303: return "See Other";
         case 400: return "Bad Request";
         case 404: return "Not Found";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
         case 500: return "Internal Server Error";
@@ -344,7 +363,83 @@ static bool parse_request(const std::string& head, Request& request) {
         request.query = request.path.substr(query + 1);
         request.path.resize(query);
     }
+    // Header fields, lower-cased. The owner desk session is read from this map; the body is never allowed to
+    // declare it. A proxy may add headers, and a repeated field keeps the last value.
+    size_t line = head.find("\r\n");
+    while (line != std::string::npos) {
+        const size_t end = head.find("\r\n", line + 2);
+        if (end == std::string::npos) break;
+        const std::string row = head.substr(line + 2, end - line - 2);
+        const size_t colon = row.find(':');
+        if (colon != std::string::npos) {
+            std::string key = trim(row.substr(0, colon));
+            std::transform(key.begin(), key.end(), key.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (!key.empty()) request.headers[key] = trim(row.substr(colon + 1));
+        }
+        line = end;
+    }
     return true;
+}
+
+static std::string cookie_value(const Request& request, const std::string& name) {
+    auto found = request.headers.find("cookie");
+    if (found == request.headers.end()) return {};
+    const std::string& all = found->second;
+    size_t at = 0;
+    while (at < all.size()) {
+        const size_t end = all.find(';', at);
+        const std::string row = trim(all.substr(at, end == std::string::npos ? std::string::npos : end - at));
+        const size_t equals = row.find('=');
+        if (equals != std::string::npos && trim(row.substr(0, equals)) == name) {
+            return trim(row.substr(equals + 1));
+        }
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return {};
+}
+
+// A form body is application/x-www-form-urlencoded. The field reader decodes `+` and `%XX`; a name that is
+// absent answers empty, so a handler refuses by its own name rather than reading a value that was not sent.
+static std::string url_decode(const std::string& value) {
+    auto nibble = [](unsigned char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if (c == '+') {
+            out += ' ';
+        } else if (c == '%' && i + 2 < value.size() &&
+                   nibble(static_cast<unsigned char>(value[i + 1])) >= 0 &&
+                   nibble(static_cast<unsigned char>(value[i + 2])) >= 0) {
+            out += static_cast<char>(nibble(static_cast<unsigned char>(value[i + 1])) * 16 +
+                                     nibble(static_cast<unsigned char>(value[i + 2])));
+            i += 2;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+static std::string form_field(const std::string& body, const std::string& name) {
+    size_t at = 0;
+    while (at <= body.size()) {
+        const size_t end = body.find('&', at);
+        const std::string pair = body.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        const size_t equals = pair.find('=');
+        if (equals != std::string::npos && url_decode(pair.substr(0, equals)) == name) {
+            return url_decode(pair.substr(equals + 1));
+        }
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return {};
 }
 
 static std::string key_path() { return g_secret + "/tokenrouter.key"; }
@@ -373,7 +468,7 @@ static const char* kSchema =
     "origin TEXT, model TEXT);"
     "CREATE TABLE IF NOT EXISTS messages ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, role TEXT NOT NULL,"
-    "content TEXT NOT NULL, model TEXT, request_id TEXT, agent_id TEXT, digest TEXT);"
+    "content TEXT NOT NULL, model TEXT, request_id TEXT, agent_id TEXT, digest TEXT, origin TEXT);"
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 
 // The agent id is derived from the certificate this service already serves, so it is one identity across
@@ -495,7 +590,7 @@ static std::string refuse_rows(int limit) {
 // rather than given a second implementation of either.
 static std::string tool_call(const std::string& name, const std::string& args_json, std::string& record);
 static void store_row(const char* role, const std::string& content, const std::string& model,
-                      const std::string& request_id);
+                      const std::string& request_id, const std::string& explicit_origin = std::string());
 
 // Declared here because the document store is written before the shell runner and the column reader, and this
 // file keeps one implementation of each rather than a local copy to dodge the ordering.
@@ -924,8 +1019,19 @@ static bool store_init() {
         // An older store predates these two columns; adding them keeps its rows.
         exec(db, "ALTER TABLE messages ADD COLUMN agent_id TEXT");
         exec(db, "ALTER TABLE messages ADD COLUMN digest TEXT");
+        // FBDH-001: a stored row has an origin. A user row is owner-origin. A row that carries the client stop
+        // line is harness-origin and is kept as history but never replayed into a model request. The text is not
+        // rewritten; only its origin is recorded.
+        exec(db, "ALTER TABLE messages ADD COLUMN origin TEXT");
         ensure_identity(db);
+        // The legacy import runs before the origin update, so every imported row is classified too.
         import_legacy_log(db);
+        exec(db, "UPDATE messages SET origin = CASE WHEN role='user' THEN 'owner' ELSE role END"
+                 " WHERE origin IS NULL");
+        // A user row is never harness-origin: an owner instruction that says "do not continue" stays an
+        // owner instruction. Only a non-user row that carries the client stop wording is kept out of replay.
+        exec(db, "UPDATE messages SET origin='harness' WHERE role <> 'user' AND (content LIKE"
+                 " '%stopped the previous response%' OR content LIKE '%do not continue%')");
         // R12: the six memory planes the contract names, each its own table with its own key space, so a
         // plane can be read, written and refused by name instead of all memory being one message list.
         // Episodic carries an outcome column because the contract's own question is what happened, with
@@ -978,7 +1084,29 @@ static bool store_init() {
              // AP-FB-BC-003 Art. 4: a collaboration message from an identified agent, with its turn as the one
              // source of the reply. The reply is the DeepSeek model's own row; nothing here writes prose for it.
              "CREATE TABLE IF NOT EXISTS collab(id TEXT PRIMARY KEY, from_agent TEXT NOT NULL,"
-             " to_agent TEXT NOT NULL, text TEXT NOT NULL, turn TEXT, at TEXT NOT NULL);");
+             " to_agent TEXT NOT NULL, text TEXT NOT NULL, turn TEXT, at TEXT NOT NULL,"
+             " origin_body TEXT, origin_controller TEXT, origin_evidence TEXT, speaker TEXT);"
+             // FWCA-001-B: a steering instruction is an inbound user record for one running turn. It is not
+             // an outbound response queue and it does not create a turn; the same turn applies it at its next
+             // safe boundary. Its key makes a retry idempotent.
+             "CREATE TABLE IF NOT EXISTS steering(id TEXT PRIMARY KEY, turn TEXT NOT NULL, at TEXT NOT NULL,"
+             " text TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, delivered_at TEXT, applied_at TEXT,"
+             " request_digest TEXT, note TEXT);"
+             // Accounts and sessions. A password is stored only as a scrypt hash. The session cookie's token is
+             // stored only as a SHA-256 hash. A reset token is printed once by the operator and stored as a hash.
+             // The old desk_codes table is kept so an older store's rows stay evidence, but nothing mints a code.
+             "CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+             " username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL,"
+             " role TEXT NOT NULL DEFAULT 'owner', status TEXT NOT NULL DEFAULT 'active',"
+             " failed_attempts INTEGER NOT NULL DEFAULT 0, locked_until TEXT NOT NULL DEFAULT '',"
+             " created_at TEXT NOT NULL, last_login_at TEXT NOT NULL DEFAULT '');"
+             "CREATE TABLE IF NOT EXISTS reset_tokens(token_hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL,"
+             " created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT NOT NULL DEFAULT '');"
+             "CREATE TABLE IF NOT EXISTS desk_codes(code_hash TEXT PRIMARY KEY, caller TEXT NOT NULL,"
+             " created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT);"
+             "CREATE TABLE IF NOT EXISTS desk_sessions(token_hash TEXT PRIMARY KEY, caller TEXT NOT NULL,"
+             " created_at TEXT NOT NULL, last_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT,"
+             " account_id INTEGER NOT NULL DEFAULT 0);");
         // A turn now reports what it is doing, not only whether it is running (Art. 2.6). An older store keeps
         // its rows; the column is added once and stays empty for turns that already finished.
         exec(db, "ALTER TABLE turns ADD COLUMN phase TEXT");
@@ -996,9 +1124,275 @@ static bool store_init() {
         exec(db, "ALTER TABLE events ADD COLUMN feeling_family TEXT");
         exec(db, "ALTER TABLE events ADD COLUMN feeling_end TEXT");
         exec(db, "ALTER TABLE events ADD COLUMN feeling_end_family TEXT");
+        exec(db, "ALTER TABLE collab ADD COLUMN origin_body TEXT");
+        exec(db, "ALTER TABLE collab ADD COLUMN origin_controller TEXT");
+        exec(db, "ALTER TABLE collab ADD COLUMN origin_evidence TEXT");
+        exec(db, "ALTER TABLE collab ADD COLUMN speaker TEXT");
+        // An older store predates the account id on a session row. Its rows keep their hash and caller, but a
+        // session without an account is not a live desk session; the owner signs in again after the upgrade.
+        exec(db, "ALTER TABLE desk_sessions ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0");
     }
     sqlite3_close(db);
     return held;
+}
+
+// ---------------------------------------------------------------- accounts
+// A password is never stored, logged or returned. scrypt (OpenSSL's EVP_PBE_scrypt) hashes it with a random
+// 16-byte salt; the stored string names the cost so a later cost change can verify old rows and rehash them.
+// The session table keeps only a SHA-256 of the cookie token, and the reset table keeps only a hash of a token
+// the operator prints once.
+static std::string hex_encode(const unsigned char* bytes, size_t length) {
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(length * 2);
+    for (size_t i = 0; i < length; ++i) {
+        out += digits[bytes[i] >> 4];
+        out += digits[bytes[i] & 15];
+    }
+    return out;
+}
+
+static int hex_value(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool hex_decode(const std::string& text, std::vector<unsigned char>& out) {
+    if (text.size() % 2 != 0) return false;
+    out.clear();
+    out.reserve(text.size() / 2);
+    for (size_t i = 0; i < text.size(); i += 2) {
+        int high = hex_value(static_cast<unsigned char>(text[i]));
+        int low = hex_value(static_cast<unsigned char>(text[i + 1]));
+        if (high < 0 || low < 0) return false;
+        out.push_back(static_cast<unsigned char>((high << 4) | low));
+    }
+    return true;
+}
+
+static std::string path_escape(const std::string& value) {
+    std::string out;
+    out.reserve(value.size() + 16);
+    for (char c : value) {
+        switch (c) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+static std::string password_hash(const std::string& password) {
+    unsigned char salt[16] = {0};
+    unsigned char digest[32] = {0};
+    if (RAND_bytes(salt, sizeof(salt)) != 1) return {};
+    if (EVP_PBE_scrypt(password.data(), password.size(), salt, sizeof(salt), 32768, 8, 1,
+                       64ull * 1024 * 1024, digest, sizeof(digest)) != 1) return {};
+    return "scrypt$32768$8$1$" + hex_encode(salt, sizeof(salt)) + "$" +
+           hex_encode(digest, sizeof(digest));
+}
+
+static bool password_verify(const std::string& password, const std::string& stored) {
+    std::vector<std::string> parts;
+    size_t at = 0;
+    while (true) {
+        const size_t dollar = stored.find('$', at);
+        parts.push_back(stored.substr(at, dollar == std::string::npos ? std::string::npos : dollar - at));
+        if (dollar == std::string::npos) break;
+        at = dollar + 1;
+    }
+    if (parts.size() != 6 || parts[0] != "scrypt") return false;
+    char* end = nullptr;
+    const long n = strtol(parts[1].c_str(), &end, 10);
+    if (!end || *end) return false;
+    const long r = strtol(parts[2].c_str(), &end, 10);
+    if (!end || *end) return false;
+    const long p = strtol(parts[3].c_str(), &end, 10);
+    if (!end || *end) return false;
+    if (n < 1024 || n > 1048576 || r < 1 || r > 32 || p < 1 || p > 16) return false;
+    std::vector<unsigned char> salt, wanted;
+    if (!hex_decode(parts[4], salt) || !hex_decode(parts[5], wanted)) return false;
+    if (salt.size() < 8 || wanted.size() < 16 || wanted.size() > 64) return false;
+    std::vector<unsigned char> derived(wanted.size());
+    if (EVP_PBE_scrypt(password.data(), password.size(), salt.data(), salt.size(),
+                       static_cast<uint64_t>(n), static_cast<uint64_t>(r), static_cast<uint64_t>(p),
+                       64ull * 1024 * 1024, derived.data(), derived.size()) != 1) return false;
+    return CRYPTO_memcmp(derived.data(), wanted.data(), wanted.size()) == 0;
+}
+
+struct Account {
+    long long id = 0;
+    std::string username, password_hash, role, status, locked_until;
+    int failed_attempts = 0;
+};
+
+static bool account_by_username(sqlite3* db, const std::string& username, Account& account) {
+    sqlite3_stmt* q = nullptr;
+    bool found = false;
+    if (sqlite3_prepare_v2(db, "SELECT id, username, password_hash, role, status, failed_attempts,"
+                               " locked_until FROM accounts WHERE username = ?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            account.id = sqlite3_column_int64(q, 0);
+            account.username = column_text(q, 1);
+            account.password_hash = column_text(q, 2);
+            account.role = column_text(q, 3);
+            account.status = column_text(q, 4);
+            account.failed_attempts = sqlite3_column_int(q, 5);
+            account.locked_until = column_text(q, 6);
+            found = true;
+        }
+        sqlite3_finalize(q);
+    }
+    return found;
+}
+
+static int account_count(sqlite3* db) {
+    sqlite3_stmt* q = nullptr;
+    int count = -1;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM accounts", -1, &q, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(q) == SQLITE_ROW) count = sqlite3_column_int(q, 0);
+        sqlite3_finalize(q);
+    }
+    return count;
+}
+
+static bool accounts_empty() {
+    sqlite3* db = db_open();
+    if (!db) return false;
+    const int count = account_count(db);
+    sqlite3_close(db);
+    return count == 0;
+}
+
+static bool username_ok(const std::string& name) {
+    if (name.size() < 3 || name.size() > 32) return false;
+    for (unsigned char c : name) {
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+static bool session_create(sqlite3* db, long long account_id, const std::string& username,
+                           std::string& token, std::string& expires) {
+    unsigned char raw[32] = {0};
+    if (RAND_bytes(raw, sizeof(raw)) != 1) return false;
+    token = hex_encode(raw, sizeof(raw));
+    expires = utc_iso_offset(30 * 86400);
+    sqlite3_stmt* q = nullptr;
+    bool held = false;
+    if (sqlite3_prepare_v2(db, "INSERT INTO desk_sessions(token_hash, caller, created_at, last_at, expires_at,"
+                               " revoked_at, account_id) VALUES(?,?,?,?,?,NULL,?)", -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso(), hash = sha256_hex(token);
+        sqlite3_bind_text(q, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, username.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 5, expires.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 6, account_id);
+        held = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    return held;
+}
+
+static bool session_user(const Request& request, Account& account) {
+    const std::string token = cookie_value(request, "basement_session");
+    if (token.empty()) return false;
+    sqlite3* db = db_open();
+    if (!db) return false;
+    sqlite3_stmt* q = nullptr;
+    bool live = false;
+    if (sqlite3_prepare_v2(db, "SELECT a.id, a.username, a.password_hash, a.role, a.status,"
+                               " a.failed_attempts, a.locked_until, s.expires_at, s.revoked_at"
+                               " FROM desk_sessions s JOIN accounts a ON a.id = s.account_id"
+                               " WHERE s.token_hash = ?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            account.id = sqlite3_column_int64(q, 0);
+            account.username = column_text(q, 1);
+            account.password_hash = column_text(q, 2);
+            account.role = column_text(q, 3);
+            account.status = column_text(q, 4);
+            account.failed_attempts = sqlite3_column_int(q, 5);
+            account.locked_until = column_text(q, 6);
+            const std::string expires = column_text(q, 7);
+            const std::string revoked = column_text(q, 8);
+            live = account.status == "active" && account.role == "owner" && revoked.empty() &&
+                   expires > utc_iso();
+        }
+        sqlite3_finalize(q);
+    }
+    if (live && sqlite3_prepare_v2(db, "UPDATE desk_sessions SET last_at = ? WHERE token_hash = ?", -1, &q,
+                                   nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    return live;
+}
+
+static bool owner_session(const Request& request) {
+    Account account;
+    return session_user(request, account);
+}
+
+static int issue_reset(const std::string& username) {
+    if (!file_present(db_path())) {
+        printf("refused: store-absent %s\n", db_path().c_str());
+        return 1;
+    }
+    sqlite3* db = db_open();
+    if (!db) {
+        printf("refused: store-unavailable %s\n", db_path().c_str());
+        return 1;
+    }
+    Account account;
+    if (!account_by_username(db, username, account)) {
+        sqlite3_close(db);
+        printf("refused: account-absent %s\n", username.c_str());
+        return 1;
+    }
+    if (account.status == "disabled") {
+        sqlite3_close(db);
+        printf("refused: account-disabled %s\n", account.username.c_str());
+        return 1;
+    }
+    unsigned char raw[32] = {0};
+    if (RAND_bytes(raw, sizeof(raw)) != 1) {
+        sqlite3_close(db);
+        printf("refused: random-absent\n");
+        return 1;
+    }
+    const std::string token = hex_encode(raw, sizeof(raw));
+    const std::string at = utc_iso(), expires = utc_iso_offset(15 * 60);
+    sqlite3_stmt* q = nullptr;
+    bool held = false;
+    if (sqlite3_prepare_v2(db, "INSERT INTO reset_tokens(token_hash, account_id, created_at, expires_at, used_at)"
+                               " VALUES(?,?,?,?,'')", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, expires.c_str(), -1, SQLITE_TRANSIENT);
+        held = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    if (!held) {
+        printf("refused: reset-token-unwritable\n");
+        return 1;
+    }
+    printf("reset token for %s (valid 15 minutes, works once):\n%s\n", account.username.c_str(), token.c_str());
+    return 0;
 }
 
 static const char* kPlaneNames[] = {"working", "episodic", "semantic", "procedural", "social",
@@ -1087,7 +1481,7 @@ static std::vector<std::string> history_rows(size_t limit) {
     sqlite3* db = db_open();
     if (!db) return rows;
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT at, role, content, model, request_id FROM messages"
+    if (sqlite3_prepare_v2(db, "SELECT at, role, content, model, request_id, origin FROM messages"
                                " ORDER BY id DESC LIMIT ?", -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(limit));
         while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -1097,9 +1491,10 @@ static std::vector<std::string> history_rows(size_t limit) {
             };
             std::string row = "{\"at\":\"" + json_escape(text(0)) + "\",\"role\":\"" +
                               json_escape(text(1)) + "\",\"content\":\"" + json_escape(text(2)) + "\"";
-            std::string model = text(3), request_id = text(4);
+            std::string model = text(3), request_id = text(4), origin = text(5);
             if (!model.empty()) row += ",\"model\":\"" + json_escape(model) + "\"";
             if (!request_id.empty()) row += ",\"request_id\":\"" + json_escape(request_id) + "\"";
+            if (!origin.empty()) row += ",\"origin\":\"" + json_escape(origin) + "\"";
             row += "}";
             rows.push_back(row);
         }
@@ -1123,14 +1518,21 @@ static bool repeats_pending_user_row(const std::string& text) {
 
 static void store_row(const char* role, const std::string& content,
                       const std::string& model = std::string(),
-                      const std::string& request_id = std::string()) {
+                      const std::string& request_id = std::string(),
+                      const std::string& explicit_origin) {
     sqlite3* db = db_open();
     if (!db) return;
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, "INSERT INTO messages(at, role, content, model, request_id, agent_id, digest)"
-                               " VALUES(?,?,?,?,?,?,?)", -1, &stmt, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "INSERT INTO messages(at, role, content, model, request_id, agent_id, digest,"
+                               " origin) VALUES(?,?,?,?,?,?,?,?)", -1, &stmt, nullptr) == SQLITE_OK) {
         std::string at = utc_iso();
         std::string id = agent_id();
+        std::string origin = explicit_origin.empty()
+                                  ? (std::string(role) == "user" ? "owner" : role)
+                                  : explicit_origin;
+        if (std::string(role) != "user" &&
+            (content.find("stopped the previous response") != std::string::npos ||
+             content.find("do not continue") != std::string::npos)) origin = "harness";
         std::string digest = "sha256:" + sha256_hex(at + "|" + role + "|" + content + "|" + model + "|" +
                                                     request_id + "|" + id);
         sqlite3_bind_text(stmt, 1, at.c_str(), -1, SQLITE_TRANSIENT);
@@ -1142,6 +1544,7 @@ static void store_row(const char* role, const std::string& content,
         else sqlite3_bind_text(stmt, 5, request_id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 6, id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 7, digest.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 8, origin.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_step(stmt);
         sqlite3_finalize(stmt);
     }
@@ -2124,6 +2527,153 @@ static void turn_write(const std::string& id, const std::string& state, const st
     sqlite3_close(db);
 }
 
+// FWCA-001-B. A steering instruction is stored before it is delivered, it never creates or renames a turn, and
+// a repeat of the same key returns the same row. The states are recorded -> delivered -> applied, or refused.
+struct SteerRow {
+    std::string id, turn, text, digest, state, at, delivered_at, applied_at, request_digest, note;
+    long long seq = 0;
+    bool found = false;
+};
+
+static bool steer_load(const std::string& id, SteerRow& out) {
+    sqlite3* db = db_open();
+    if (!db) return false;
+    sqlite3_stmt* q = nullptr;
+    out.found = false;
+    if (sqlite3_prepare_v2(db, "SELECT rowid, id, turn, text, digest, state, at, delivered_at, applied_at,"
+                               " request_digest, note FROM steering WHERE id = ?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            out.seq = sqlite3_column_int64(q, 0);
+            out.id = column_text(q, 1);
+            out.turn = column_text(q, 2);
+            out.text = column_text(q, 3);
+            out.digest = column_text(q, 4);
+            out.state = column_text(q, 5);
+            out.at = column_text(q, 6);
+            out.delivered_at = column_text(q, 7);
+            out.applied_at = column_text(q, 8);
+            out.request_digest = column_text(q, 9);
+            out.note = column_text(q, 10);
+            out.found = true;
+        }
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    return out.found;
+}
+
+static std::string steer_json(const SteerRow& r) {
+    return "{\"seq\":" + std::to_string(r.seq) + ",\"steer\":\"" + json_escape(r.id) + "\",\"turn\":\"" +
+           json_escape(r.turn) + "\",\"text\":\"" + json_escape(r.text) + "\",\"digest\":\"" + r.digest +
+           "\",\"state\":\"" + r.state + "\",\"at\":\"" + r.at + "\",\"delivered_at\":\"" +
+           r.delivered_at + "\",\"applied_at\":\"" + r.applied_at + "\",\"request_digest\":\"" +
+           r.request_digest + "\",\"note\":\"" + json_escape(r.note) + "\"}";
+}
+
+// The acknowledgment of a steering POST says whether this call stored the row or found the same key already
+// stored. A retry after a dropped response gets duplicate=true and the same row, never a second instruction.
+static std::string steer_ack(const SteerRow& r, bool duplicate) {
+    return "{\"duplicate\":" + std::string(duplicate ? "true" : "false") + "," + steer_json(r).substr(1);
+}
+
+static bool steer_insert(const std::string& id, const std::string& turn, const std::string& text,
+                         const std::string& digest, const std::string& state, const std::string& note) {
+    sqlite3* db = db_open();
+    if (!db) return false;
+    sqlite3_stmt* q = nullptr;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, "INSERT INTO steering(id, turn, at, text, digest, state, note)"
+                               " VALUES(?,?,?,?,?,?,?)", -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, turn.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 4, text.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 5, digest.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 6, state.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 7, note.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+    return ok;
+}
+
+static int steer_pending(const std::string& turn) {
+    sqlite3* db = db_open();
+    int n = 0;
+    if (db) {
+        sqlite3_stmt* q = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM steering WHERE turn = ? AND state = 'recorded'", -1,
+                               &q, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(q, 1, turn.c_str(), -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(q) == SQLITE_ROW) n = sqlite3_column_int(q, 0);
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+    }
+    return n;
+}
+
+// Called at the top of every model round, the safe boundary after any tool call. The instruction becomes a user
+// message for the remaining work; the turn row and its id are untouched, and no operation is cancelled.
+static std::vector<std::string> steer_drain(const std::string& turn, std::string& messages) {
+    std::vector<std::string> ids;
+    sqlite3* db = db_open();
+    if (!db) return ids;
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT id, text, at FROM steering WHERE turn = ? AND state = 'recorded'"
+                               " ORDER BY rowid", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, turn.c_str(), -1, SQLITE_TRANSIENT);
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const std::string id = column_text(q, 0), text = column_text(q, 1), at = column_text(q, 2);
+            messages += ",{\"role\":\"user\",\"content\":\"Steering instruction " + json_escape(id) +
+                        " from the commissioning user, received " + json_escape(at) +
+                        ". It revises the remaining work and does not cancel this turn. Apply it before the next "
+                        "consequential operation. The instruction follows: " + json_escape(text) + "\"}";
+            ids.push_back(id);
+        }
+        sqlite3_finalize(q);
+    }
+    if (!ids.empty()) {
+        sqlite3_stmt* u = nullptr;
+        const std::string at = utc_iso();
+        if (sqlite3_prepare_v2(db, "UPDATE steering SET state = 'delivered', delivered_at = ?"
+                                   " WHERE id = ? AND state = 'recorded'", -1, &u, nullptr) == SQLITE_OK) {
+            for (const std::string& id : ids) {
+                sqlite3_bind_text(u, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(u, 2, id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(u);
+                sqlite3_reset(u);
+            }
+            sqlite3_finalize(u);
+        }
+    }
+    sqlite3_close(db);
+    return ids;
+}
+
+static void steer_applied(const std::vector<std::string>& ids, const std::string& request_digest) {
+    if (ids.empty()) return;
+    sqlite3* db = db_open();
+    if (!db) return;
+    sqlite3_stmt* q = nullptr;
+    const std::string at = utc_iso();
+    if (sqlite3_prepare_v2(db, "UPDATE steering SET state = 'applied', applied_at = ?, request_digest = ?"
+                               " WHERE id = ? AND state = 'delivered'", -1, &q, nullptr) == SQLITE_OK) {
+        for (const std::string& id : ids) {
+            sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(q, 2, request_digest.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(q, 3, id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(q);
+            sqlite3_reset(q);
+        }
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+}
+
 static void turn_partial(const std::string& id, const std::string& text) {
     sqlite3* db = db_open();
     if (!db) return;
@@ -2557,7 +3107,8 @@ static std::string events_json(const std::string& turn, long long after, int lim
 // The collaboration record names the author, the turn that carries the reply and the reply as the store holds it.
 // The reply is never copied here: it is the model's own assistant row, so there is one author of it.
 static std::string collab_json(const std::string& id, size_t limit) {
-    std::string sql = "SELECT c.id, c.from_agent, c.to_agent, c.text, c.turn, c.at, t.state, t.reply"
+    std::string sql = "SELECT c.id, c.from_agent, c.to_agent, c.text, c.turn, c.at, t.state, t.reply,"
+                      " c.origin_body, c.origin_controller, c.origin_evidence, c.speaker"
                       " FROM collab c LEFT JOIN turns t ON t.id = c.turn";
     if (!id.empty()) sql += " WHERE c.id = ?";
     sql += " ORDER BY c.at DESC LIMIT " + std::to_string(limit);
@@ -2576,7 +3127,10 @@ static std::string collab_json(const std::string& id, size_t limit) {
                         "\",\"text\":\"" + json_escape(column_text(q, 3)) + "\",\"turn\":\"" +
                         json_escape(column_text(q, 4)) + "\",\"at\":\"" + json_escape(column_text(q, 5)) +
                         "\",\"state\":\"" + json_escape(column_text(q, 6)) + "\",\"reply\":\"" +
-                        json_escape(column_text(q, 7)) + "\"}";
+                        json_escape(column_text(q, 7)) + "\",\"speaker\":\"" + json_escape(column_text(q, 11)) +
+                        "\",\"origin\":{\"body\":\"" + json_escape(column_text(q, 8)) +
+                        "\",\"controller\":\"" + json_escape(column_text(q, 9)) + "\",\"evidence\":\"" +
+                        json_escape(column_text(q, 10)) + "\"}}";
             }
             sqlite3_finalize(q);
         }
@@ -2588,6 +3142,16 @@ static std::string collab_json(const std::string& id, size_t limit) {
 static Reply handle_api_chat(const Request& request) {
     Reply reply;
     g_chats.fetch_add(1);
+    // A client may send owner user text. It may not assign a system or developer role: that role is the
+    // harness contract alone. The default answer to such a write is refusal, recorded by name.
+    std::string requested_role;
+    if (json_field(request.body, "role", requested_role) && requested_role != "user") {
+        refuse_record("unauthorized-system-instruction", "/api/chat");
+        reply.status = 403;
+        reply.body = json_error("role-not-authorized",
+                                "the chat surface accepts owner user text, not role " + requested_role);
+        return reply;
+    }
     std::string text;
     if (!json_field(request.body, "text", text) || trim(text).empty()) {
         reply.status = 400;
@@ -2670,6 +3234,453 @@ static Reply handle_api_chat(const Request& request) {
     return reply;
 }
 
+// ---------------------------------------------------------------- account pages and handlers
+// The sign-in, sign-up and reset pages are real forms. A form posts to this service and the service answers
+// with a redirect and the session cookie, or with the same page and an error. Nothing here prints a password
+// or a token: the stored value is a hash, and the reset token is printed only by the operator's own command.
+static Reply redirect_to(const std::string& location, const std::string& extra = std::string()) {
+    Reply reply;
+    reply.status = 303;
+    reply.type = "text/plain; charset=utf-8";
+    reply.body = "";
+    reply.extra = "Location: " + location + "\r\n" + extra;
+    return reply;
+}
+
+static std::string session_cookie(const std::string& token) {
+    return "Set-Cookie: basement_session=" + token +
+           "; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000\r\n";
+}
+
+static std::string cookie_clear() {
+    return "Set-Cookie: basement_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0\r\n";
+}
+
+static Reply auth_reply(const std::string& html, int status) {
+    Reply reply;
+    reply.status = status;
+    reply.type = "text/html; charset=utf-8";
+    reply.body = html;
+    reply.no_store = true;
+    return reply;
+}
+
+static std::string auth_head(const std::string& title) {
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+           "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
+           "<meta name=\"theme-color\" content=\"#0c0e11\">\n"
+           "<title>" + path_escape(title) + " - Basement Chat</title>\n"
+           "<link rel=\"manifest\" href=\"/manifest.webmanifest\">\n"
+           "<link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\">\n"
+           "<link rel=\"stylesheet\" href=\"/controls.css\">\n"
+           "<link rel=\"stylesheet\" href=\"/styles.css\">\n"
+           "<link rel=\"stylesheet\" href=\"/auth.css\">\n"
+           "</head>\n<body class=\"auth\">\n<main class=\"auth-card\">\n";
+}
+
+static std::string auth_page(const std::string& title, const std::string& heading,
+                             const std::string& intro, const std::string& error,
+                             const std::string& note, const std::string& form,
+                             const std::string& alt) {
+    std::string page = auth_head(title);
+    page += "<div class=\"auth-mark\" aria-hidden=\"true\"></div>\n";
+    page += "<h1>" + path_escape(heading) + "</h1>\n";
+    page += "<p class=\"auth-intro\">" + path_escape(intro) + "</p>\n";
+    if (!error.empty()) page += "<p class=\"auth-error\" role=\"alert\">" + path_escape(error) + "</p>\n";
+    if (!note.empty()) page += "<p class=\"auth-note\">" + path_escape(note) + "</p>\n";
+    page += form;
+    if (!alt.empty()) page += "<div class=\"auth-alt\">" + alt + "</div>\n";
+    page += "</main>\n</body>\n</html>\n";
+    return page;
+}
+
+static std::string auth_form(const std::string& action, const std::string& submit, bool signup,
+                             const std::string& username) {
+    std::string form = "<form class=\"auth-form\" method=\"post\" action=\"" + action + "\">\n";
+    form += "<label for=\"username\">Username</label>\n"
+            "<input id=\"username\" name=\"username\" type=\"text\" autocomplete=\"username\""
+            " autocapitalize=\"none\" spellcheck=\"false\" required maxlength=\"32\" value=\"" +
+            path_escape(username) + "\">\n";
+    form += "<label for=\"password\">" + std::string(signup ? "Password (10+ characters)" : "Password") +
+            "</label>\n<input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"" +
+            std::string(signup ? "new-password" : "current-password") + "\" required maxlength=\"200\">\n";
+    if (signup) {
+        form += "<label for=\"confirm\">Confirm password</label>\n"
+                "<input id=\"confirm\" name=\"confirm\" type=\"password\" autocomplete=\"new-password\""
+                " required maxlength=\"200\">\n";
+    }
+    form += "<button class=\"auth-submit\" type=\"submit\">" + submit + "</button>\n</form>\n";
+    return form;
+}
+
+static Reply signin_page(const Request& request, const std::string& error, int status,
+                         const std::string& username, const std::string& notice) {
+    if (status == 200 && error.empty() && owner_session(request)) return redirect_to("/");
+    std::string alt = "<a href=\"/reset\">Forgot password?</a>";
+    if (accounts_empty()) {
+        alt = "<a href=\"/sign-up\">First run: create the owner account</a> " + alt;
+    }
+    return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.", error, notice,
+                                auth_form("/sign-in", "Sign in", false, username), alt), status);
+}
+
+static Reply signup_page(const std::string& error, int status) {
+    if (!accounts_empty()) {
+        return auth_reply(auth_page("Sign up", "Registration is closed",
+                                    "This desk already has its owner account.", "", "", "",
+                                    "<a href=\"/sign-in\">Sign in</a>"), status);
+    }
+    return auth_reply(auth_page("Sign up", "Create the owner account",
+                                "The first account owns this desk. Use 10 or more characters for the password.",
+                                error, "", auth_form("/sign-up", "Create account", true, ""),
+                                "<a href=\"/sign-in\">Already have an account? Sign in</a>"), status);
+}
+
+static Reply reset_page(const std::string& error, int status, const std::string& username) {
+    std::string form = "<form class=\"auth-form\" method=\"post\" action=\"/reset\">\n";
+    form += "<label for=\"username\">Username</label>\n"
+            "<input id=\"username\" name=\"username\" type=\"text\" autocomplete=\"username\""
+            " autocapitalize=\"none\" spellcheck=\"false\" required maxlength=\"32\" value=\"" +
+            path_escape(username) + "\">\n";
+    form += "<label for=\"token\">Reset token</label>\n"
+            "<input id=\"token\" name=\"token\" type=\"text\" autocomplete=\"one-time-code\""
+            " autocapitalize=\"none\" spellcheck=\"false\" required maxlength=\"128\">\n";
+    form += "<label for=\"password\">New password (10+ characters)</label>\n"
+            "<input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"new-password\""
+            " required maxlength=\"200\">\n";
+    form += "<label for=\"confirm\">Confirm new password</label>\n"
+            "<input id=\"confirm\" name=\"confirm\" type=\"password\" autocomplete=\"new-password\""
+            " required maxlength=\"200\">\n";
+    form += "<button class=\"auth-submit\" type=\"submit\">Set new password</button>\n</form>\n";
+    std::string alt = "<a href=\"/sign-in\">Back to sign-in</a>"
+                      "<span class=\"auth-hint\">The operator runs <code>deploy/reset-token.sh &lt;username&gt;</code>"
+                      " as root. The token prints once and works once.</span>";
+    return auth_reply(auth_page("Reset password", "Reset password",
+                                "Set a new password with a reset token.", error, "", form, alt), status);
+}
+
+static Reply handle_signin_form(const Request& request) {
+    if (owner_session(request)) return redirect_to("/");
+    const std::string username = trim(form_field(request.body, "username"));
+    const std::string password = form_field(request.body, "password");
+    if (username.empty() || password.empty()) {
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                    "Enter your username and password.", "",
+                                    auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), 400);
+    }
+    sqlite3* db = db_open();
+    if (!db) return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                        "The account store is not available.", "", "", ""), 503);
+    Account account;
+    if (!account_by_username(db, username, account)) {
+        sqlite3_close(db);
+        refuse_record("account-signin-refused", "/sign-in");
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                    "That username or password is not correct.", "",
+                                    auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), 401);
+    }
+    if (account.status == "disabled") {
+        sqlite3_close(db);
+        refuse_record("account-disabled", "/sign-in");
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                    "This account is disabled. The operator can enable it.", "",
+                                    auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), 403);
+    }
+    const std::string now = utc_iso();
+    if (!account.locked_until.empty() && account.locked_until > now) {
+        sqlite3_close(db);
+        refuse_record("account-locked", "/sign-in");
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                    "This account is locked after 5 wrong passwords. Try again after 15 minutes.",
+                                    "", auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), 403);
+    }
+    if (!password_verify(password, account.password_hash)) {
+        const int failed = account.failed_attempts + 1;
+        sqlite3_stmt* q = nullptr;
+        if (failed >= 5) {
+            if (sqlite3_prepare_v2(db, "UPDATE accounts SET failed_attempts=0, locked_until=? WHERE id=?",
+                                   -1, &q, nullptr) == SQLITE_OK) {
+                const std::string until = utc_iso_offset(15 * 60);
+                sqlite3_bind_text(q, 1, until.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(q, 2, account.id);
+                sqlite3_step(q);
+                sqlite3_finalize(q);
+            }
+        } else if (sqlite3_prepare_v2(db, "UPDATE accounts SET failed_attempts=? WHERE id=?", -1, &q,
+                                      nullptr) == SQLITE_OK) {
+            sqlite3_bind_int(q, 1, failed);
+            sqlite3_bind_int64(q, 2, account.id);
+            sqlite3_step(q);
+            sqlite3_finalize(q);
+        }
+        sqlite3_close(db);
+        refuse_record("account-signin-refused", "/sign-in");
+        const std::string detail = failed >= 5
+            ? "This account is locked after 5 wrong passwords. Try again after 15 minutes."
+            : "That username or password is not correct.";
+        return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.", detail, "",
+                                    auth_form("/sign-in", "Sign in", false, username),
+                                    "<a href=\"/reset\">Forgot password?</a>"), failed >= 5 ? 403 : 401);
+    }
+    sqlite3_stmt* q = nullptr;
+    if (sqlite3_prepare_v2(db, "UPDATE accounts SET failed_attempts=0, locked_until='', last_login_at=?"
+                               " WHERE id=?", -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    std::string token, expires;
+    const bool held = session_create(db, account.id, account.username, token, expires);
+    sqlite3_close(db);
+    if (!held) return auth_reply(auth_page("Sign in", "Sign in", "Sign in to the owner desk.",
+                                          "The session could not be stored. Try again.", "", "", ""), 503);
+    return redirect_to("/", session_cookie(token));
+}
+
+static Reply handle_signup_form(const Request& request) {
+    sqlite3* db = db_open();
+    if (!db) return auth_reply(auth_page("Sign up", "Create the owner account", "The store is not available.",
+                                        "The account store is not available.", "", "", ""), 503);
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        return auth_reply(auth_page("Sign up", "Create the owner account", "The store is not available.",
+                                    "The account store is busy. Try again.", "", "", ""), 503);
+    }
+    if (account_count(db) > 0) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return signup_page("", 403);
+    }
+    const std::string username = trim(form_field(request.body, "username"));
+    const std::string password = form_field(request.body, "password");
+    const std::string confirm = form_field(request.body, "confirm");
+    std::string problem;
+    if (!username_ok(username)) problem = "Use 3 to 32 letters, numbers, dots, dashes or underscores.";
+    else if (password.size() < 10 || password.size() > 200) problem = "The password must have 10 to 200 characters.";
+    else if (password != confirm) problem = "The passwords do not match.";
+    if (!problem.empty()) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return signup_page(problem, 400);
+    }
+    const std::string hash = password_hash(password);
+    if (hash.empty()) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return auth_reply(auth_page("Sign up", "Create the owner account", "The store is not available.",
+                                    "The password could not be hashed.", "", "", ""), 503);
+    }
+    sqlite3_stmt* q = nullptr;
+    bool inserted = false;
+    if (sqlite3_prepare_v2(db, "INSERT INTO accounts(username, password_hash, role, status, failed_attempts,"
+                               " locked_until, created_at, last_login_at)"
+                               " VALUES(?,?,'owner','active',0,'',?,'')", -1, &q, nullptr) == SQLITE_OK) {
+        const std::string at = utc_iso();
+        sqlite3_bind_text(q, 1, username.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, hash.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        inserted = sqlite3_step(q) == SQLITE_DONE;
+        sqlite3_finalize(q);
+    }
+    if (!inserted) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return signup_page("That username is taken. Choose another.", 409);
+    }
+    const long long account_id = sqlite3_last_insert_rowid(db);
+    std::string token, expires;
+    const bool held = session_create(db, account_id, username, token, expires);
+    if (!held) {
+        sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        return auth_reply(auth_page("Sign up", "Create the owner account", "The store is not available.",
+                                    "The session could not be stored.", "", "", ""), 503);
+    }
+    sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    return redirect_to("/", session_cookie(token));
+}
+
+static Reply handle_reset_form(const Request& request) {
+    const std::string username = trim(form_field(request.body, "username"));
+    const std::string token = trim(form_field(request.body, "token"));
+    const std::string password = form_field(request.body, "password");
+    const std::string confirm = form_field(request.body, "confirm");
+    std::string problem;
+    if (password.size() < 10 || password.size() > 200) problem = "The password must have 10 to 200 characters.";
+    else if (password != confirm) problem = "The passwords do not match.";
+    else if (username.empty() || token.empty()) problem = "Enter the username and the reset token.";
+    if (!problem.empty()) return reset_page(problem, 400, username);
+    sqlite3* db = db_open();
+    if (!db) return reset_page("The account store is not available.", 503, username);
+    Account account;
+    if (!account_by_username(db, username, account) || account.status == "disabled") {
+        sqlite3_close(db);
+        refuse_record("reset-token-refused", "/reset");
+        return reset_page("That reset token is not valid or has expired.", 401, username);
+    }
+    const std::string at = utc_iso();
+    sqlite3_stmt* q = nullptr;
+    bool found = false;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM reset_tokens WHERE token_hash=? AND account_id=?"
+                               " AND used_at='' AND expires_at > ?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        sqlite3_bind_text(q, 3, at.c_str(), -1, SQLITE_TRANSIENT);
+        found = sqlite3_step(q) == SQLITE_ROW;
+        sqlite3_finalize(q);
+    }
+    if (!found) {
+        sqlite3_close(db);
+        refuse_record("reset-token-refused", "/reset");
+        return reset_page("That reset token is not valid or has expired.", 401, username);
+    }
+    const std::string hash = password_hash(password);
+    if (hash.empty()) {
+        sqlite3_close(db);
+        return reset_page("The password could not be hashed.", 503, username);
+    }
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close(db);
+        return reset_page("The account store is busy. Try again.", 503, username);
+    }
+    bool updated = false;
+    if (sqlite3_prepare_v2(db, "UPDATE accounts SET password_hash=?, status='active', failed_attempts=0,"
+                               " locked_until='' WHERE id=?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        updated = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1;
+        sqlite3_finalize(q);
+    }
+    if (updated && sqlite3_prepare_v2(db, "UPDATE reset_tokens SET used_at=? WHERE account_id=? AND used_at=''",
+                                      -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    if (updated && sqlite3_prepare_v2(db, "UPDATE desk_sessions SET revoked_at=? WHERE account_id=?"
+                                          " AND revoked_at=''", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        sqlite3_step(q);
+        sqlite3_finalize(q);
+    }
+    sqlite3_exec(db, updated ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    if (!updated) return reset_page("The password could not be stored. Try again.", 503, username);
+    return redirect_to("/sign-in?reset=1");
+}
+
+static Reply handle_signout(const Request& request) {
+    const std::string token = cookie_value(request, "basement_session");
+    if (!token.empty()) {
+        sqlite3* db = db_open();
+        if (db) {
+            sqlite3_stmt* q = nullptr;
+            if (sqlite3_prepare_v2(db, "UPDATE desk_sessions SET revoked_at=? WHERE token_hash=?", -1, &q,
+                                   nullptr) == SQLITE_OK) {
+                const std::string at = utc_iso();
+                sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 2, sha256_hex(token).c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_step(q);
+                sqlite3_finalize(q);
+            }
+            sqlite3_close(db);
+        }
+    }
+    return redirect_to("/sign-in", cookie_clear());
+}
+
+static Reply handle_password(const Request& request) {
+    Account account;
+    if (!session_user(request, account)) {
+        Reply reply;
+        reply.status = 401;
+        reply.body = json_error("desk-signin-required", "sign in at /sign-in");
+        return reply;
+    }
+    std::string current, next;
+    json_field(request.body, "current", current);
+    json_field(request.body, "new", next);
+    if (next.size() < 10 || next.size() > 200) {
+        Reply reply;
+        reply.status = 400;
+        reply.body = json_error("password-weak", "the new password must have 10 to 200 characters");
+        return reply;
+    }
+    if (!password_verify(current, account.password_hash)) {
+        refuse_record("password-current-refused", "/api/password");
+        Reply reply;
+        reply.status = 403;
+        reply.body = json_error("password-current-refused", "the current password is not correct");
+        return reply;
+    }
+    const std::string hash = password_hash(next);
+    if (hash.empty()) {
+        Reply reply;
+        reply.status = 503;
+        reply.body = json_error("password-hash-failed", "the password could not be hashed");
+        return reply;
+    }
+    sqlite3* db = db_open();
+    if (!db) {
+        Reply reply;
+        reply.status = 503;
+        reply.body = json_error("store-unavailable", "the account store cannot be opened");
+        return reply;
+    }
+    sqlite3_stmt* q = nullptr;
+    bool held = false;
+    if (sqlite3_prepare_v2(db, "UPDATE accounts SET password_hash=? WHERE id=?", -1, &q, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, hash.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(q, 2, account.id);
+        held = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1;
+        sqlite3_finalize(q);
+    }
+    if (held) {
+        const std::string keep = sha256_hex(cookie_value(request, "basement_session"));
+        if (sqlite3_prepare_v2(db, "UPDATE desk_sessions SET revoked_at=? WHERE account_id=?"
+                                   " AND token_hash<>? AND revoked_at=''", -1, &q, nullptr) == SQLITE_OK) {
+            const std::string at = utc_iso();
+            sqlite3_bind_text(q, 1, at.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(q, 2, account.id);
+            sqlite3_bind_text(q, 3, keep.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_step(q);
+            sqlite3_finalize(q);
+        }
+    }
+    sqlite3_close(db);
+    Reply reply;
+    if (!held) {
+        reply.status = 503;
+        reply.body = json_error("password-unwritable", "the password could not be stored");
+        return reply;
+    }
+    reply.body = "{\"changed\":true}";
+    return reply;
+}
+
+static Reply handle_me(const Request& request) {
+    Account account;
+    if (!session_user(request, account)) {
+        Reply reply;
+        reply.status = 401;
+        reply.body = json_error("desk-signin-required", "sign in at /sign-in");
+        return reply;
+    }
+    Reply reply;
+    reply.body = "{\"username\":\"" + json_escape(account.username) + "\",\"role\":\"" +
+                 json_escape(account.role) + "\"}";
+    return reply;
+}
+
 // The model loop of one turn, on its own thread, with no socket attached to it.
 static void turn_body(const std::string& turn_id) {
     TurnLease lease(turn_id);
@@ -2695,7 +3706,16 @@ static void turn_body(const std::string& turn_id) {
     // The turn's own user row is carried in `text`, not read back from the history, so it is injected once.
     std::vector<std::string> rows_for_model;
     for (const std::string& row : history_rows(24)) {
-        std::string request_id;
+        std::string request_id, origin;
+        if (json_field(row, "origin", origin) && origin == "harness") continue;
+        // A stored collab row from before the refusal still carries the stop sentence. It is evidence, not a
+        // live instruction: the collab origin is never replayed when it carries the client stop wording.
+        if (json_field(row, "origin", origin) && origin.rfind("collab:", 0) == 0) {
+            std::string content;
+            if (json_field(row, "content", content) &&
+                (content.find("stopped the previous response") != std::string::npos ||
+                 content.find("do not continue") != std::string::npos)) continue;
+        }
         if (json_field(row, "request_id", request_id) && request_id == turn_id) continue;
         rows_for_model.push_back(row);
     }
@@ -2738,9 +3758,13 @@ static void turn_body(const std::string& turn_id) {
     auto last_partial = std::chrono::steady_clock::now();
     // Each round is one model turn. A round that asks for tools executes them and asks again with their
     // output; six rounds is the bound, so a loop cannot run forever inside one page request.
-    for (rounds = 1; rounds <= 6 && !answered && !exhausted; ++rounds) {
+    for (rounds = 1; rounds <= 8 && !answered && !exhausted; ++rounds) {
         turn_phase(turn_id, "model");
+        // The safe boundary: any instruction recorded since the last round is applied here, before the next
+        // model request and therefore before the next consequential operation.
+        std::vector<std::string> steered = steer_drain(turn_id, messages);
         std::string payload = wrap_body(messages, true);
+        steer_applied(steered, sha256_hex(payload));
         bool reached = false;
         for (attempt = 1; attempt <= kAttempts && !reached; ++attempt) {
             upstream_body.clear();
@@ -2968,6 +3992,14 @@ static void turn_body(const std::string& turn_id) {
         // The final answer follows the last result, so it is also that call's post-call statement.
         for (const std::string& event_id : open_events) event_prose(event_id, "post", raw_answer);
         open_events.clear();
+        // An instruction that arrived while this answer was being written is not allowed to end the turn. The
+        // same turn takes one more round and applies it before concluding.
+        if (steer_pending(turn_id) > 0) {
+            messages += ",{\"role\":\"system\",\"content\":\"A steering instruction from the commissioning "
+                        "user arrived while this answer was being written. Do not conclude yet; the next round "
+                        "applies it to the remaining work.\"}";
+            continue;
+        }
         if (rebuilt_cut) code = "stream-cut";
         answered = true;
     }
@@ -3027,6 +4059,41 @@ static void turn_body(const std::string& turn_id) {
 static Reply route(const Request& request) {
     Reply reply;
 
+    // The account pages are the only HTML this service renders itself. They are answered before the desk gate
+    // because a person with no session is exactly who needs them. A signed-in visitor to /sign-in goes home.
+    if (request.method == "GET" && request.path == "/sign-in") {
+        return signin_page(request, "", 200, "",
+                           query_value(request.query, "reset") == "1"
+                               ? "Password reset. Sign in with the new password." : "");
+    }
+    if (request.method == "POST" && request.path == "/sign-in") return handle_signin_form(request);
+    if (request.method == "GET" && request.path == "/sign-up") return signup_page("", 200);
+    if (request.method == "POST" && request.path == "/sign-up") return handle_signup_form(request);
+    if (request.method == "GET" && request.path == "/reset") return reset_page("", 200, "");
+    if (request.method == "POST" && request.path == "/reset") return handle_reset_form(request);
+    if (request.method == "POST" && request.path == "/api/signout") return handle_signout(request);
+
+    // The owner desk gate. Only the bridge's origin-checked desk message and the page's own contour/audio reports
+    // are answered without a session. Every other write, and every owner read, is 401 with the same code.
+    const bool bridge_post = request.method == "POST" && request.path == "/api/collab";
+    const bool page_audit = request.path == "/api/refuse" || request.path.rfind("/api/event/", 0) == 0;
+    const bool owner_read = request.path == "/api/history" || request.path == "/api/live" ||
+                            request.path == "/api/events" || request.path == "/api/me" ||
+                            request.path.rfind("/api/turn", 0) == 0 ||
+                            request.path.rfind("/api/collab", 0) == 0 ||
+                            request.path.rfind("/api/plane", 0) == 0 ||
+                            request.path.rfind("/api/document", 0) == 0 ||
+                            request.path.rfind("/api/assignment", 0) == 0;
+    if (!bridge_post && !page_audit && (request.method == "POST" || owner_read) && !owner_session(request)) {
+        refuse_record("desk-signin-required", request.path);
+        reply.status = 401;
+        reply.body = json_error("desk-signin-required", "this surface needs an owner session; sign in at /sign-in");
+        return reply;
+    }
+
+    if (request.method == "POST" && request.path == "/api/password") return handle_password(request);
+    if (request.method == "GET" && request.path == "/api/me") return handle_me(request);
+
     if (request.method == "GET" && request.path == "/health") {
         reply.body = std::string("{\"held\":true,\"schema\":\"") + kIdentitySchema +
                      "\",\"transport\":\"openssl-tls\",\"provider\":\"tokenrouter\","
@@ -3079,6 +4146,106 @@ static Reply route(const Request& request) {
         reply.no_store = true;
         reply.body = "{\"open\":" + std::string(g_live_open ? "true" : "false") + ",\"seq\":" +
                      std::to_string(g_live_seq) + ",\"text\":\"" + json_escape(g_live_text) + "\"}";
+        return reply;
+    }
+    // FWCA-001-B: an authenticated user instruction that revises a running turn. It is stored before it is
+    // delivered, the turn id is unchanged, and the same key with the same text returns the same row.
+    if (request.method == "POST" && request.path.rfind("/api/turn/", 0) == 0 &&
+        request.path.size() > 16 && request.path.compare(request.path.size() - 6, 6, "/steer") == 0) {
+        const std::string turn_id = request.path.substr(10, request.path.size() - 16);
+        std::string steer_id, text;
+        json_field(request.body, "steer", steer_id);
+        json_field(request.body, "text", text);
+        text = trim(text);
+        if (!turn_id_ok(steer_id)) {
+            reply.status = 400;
+            reply.body = json_error("steer-key-invalid", "send {\"steer\":\"st-<id>\",\"text\":\"…\"}");
+            return reply;
+        }
+        if (text.empty()) {
+            reply.status = 400;
+            reply.body = json_error("steer-empty", "the instruction has no text");
+            return reply;
+        }
+        if (text.size() > 4000) {
+            reply.status = 400;
+            reply.body = json_error("steer-too-long", "the instruction is longer than 4000 bytes");
+            return reply;
+        }
+        TurnRow turn;
+        if (!turn_load(turn_id, turn)) {
+            reply.status = 404;
+            reply.body = json_error("turn-absent", turn_id + " is not a turn this harness holds");
+            return reply;
+        }
+        if (turn.state != "running") {
+            reply.status = 409;
+            reply.body = json_error("turn-not-running",
+                                    "turn " + turn_id + " is " + turn.state + "; steering cannot create work");
+            return reply;
+        }
+        SteerRow held;
+        if (steer_load(steer_id, held)) {
+            if (held.turn == turn_id && held.text == text) {
+                reply.body = steer_ack(held, true);
+                return reply;
+            }
+            const std::string refusal = steer_id + "-refused-" + sha256_hex(text + "|" + held.digest).substr(0, 8);
+            steer_insert(refusal, turn_id, text, sha256_hex(text), "refused",
+                         "the key was reused with a different payload; the first payload is " + held.digest);
+            reply.status = 409;
+            reply.body = json_error("steer-conflict",
+                                    "steer key " + steer_id + " already holds a different payload");
+            return reply;
+        }
+        if (!steer_insert(steer_id, turn_id, text, sha256_hex(text), "recorded", "")) {
+            reply.status = 500;
+            reply.body = json_error("steer-store-failed", "the instruction could not be stored");
+            return reply;
+        }
+        SteerRow row;
+        steer_load(steer_id, row);
+        reply.body = steer_ack(row, false);
+        return reply;
+    }
+    if (request.method == "GET" && request.path.rfind("/api/turn/", 0) == 0 &&
+        request.path.size() > 19 && request.path.compare(request.path.size() - 9, 9, "/steering") == 0) {
+        const std::string turn_id = request.path.substr(10, request.path.size() - 19);
+        const int after = static_cast<int>(query_number(request.query, "after"));
+        std::string body = "{\"turn\":\"" + json_escape(turn_id) + "\",\"steering\":[";
+        bool first = true;
+        sqlite3* db = db_open();
+        if (db) {
+            sqlite3_stmt* q = nullptr;
+            if (sqlite3_prepare_v2(db, "SELECT rowid, id, turn, text, digest, state, at, delivered_at, applied_at,"
+                                       " request_digest, note FROM steering WHERE turn = ? AND rowid > ?"
+                                       " ORDER BY rowid", -1, &q, nullptr) == SQLITE_OK) {
+                sqlite3_bind_text(q, 1, turn_id.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(q, 2, after);
+                while (sqlite3_step(q) == SQLITE_ROW) {
+                    SteerRow r;
+                    r.seq = sqlite3_column_int64(q, 0);
+                    r.id = column_text(q, 1);
+                    r.turn = column_text(q, 2);
+                    r.text = column_text(q, 3);
+                    r.digest = column_text(q, 4);
+                    r.state = column_text(q, 5);
+                    r.at = column_text(q, 6);
+                    r.delivered_at = column_text(q, 7);
+                    r.applied_at = column_text(q, 8);
+                    r.request_digest = column_text(q, 9);
+                    r.note = column_text(q, 10);
+                    if (!first) body += ",";
+                    body += steer_json(r);
+                    first = false;
+                }
+                sqlite3_finalize(q);
+            }
+            sqlite3_close(db);
+        }
+        body += "]}";
+        reply.no_store = true;
+        reply.body = body;
         return reply;
     }
     // A turn is the durable unit behind one message: the page follows this row instead of holding one connection
@@ -3156,15 +4323,20 @@ static Reply route(const Request& request) {
                      "\",\"kind\":\"" + json_escape(kind) + "\",\"audio\":\"" + json_escape(status) + "\"}";
         return reply;
     }
-    // AP-FB-BC-003 Art. 4: a real channel between the repair agent and the DeepSeek Civilian. A coordination
-    // message is a turn like any other, marked with its author, so the reply is the model's own answer and the
-    // record keeps both identities apart instead of relaying words through the owner's chat.
+    // AP-FB-BC-003 Art. 4 / popit-shell issue #201: a message from the repair bridge is a desk message, not the
+    // Civilian's own line and not a turn. It carries an origin {body, controller: bridge, evidence}; without it the
+    // default answer is response-unsigned. A bridge message is recorded with speaker 'desk' and turn NULL, so the
+    // model never receives it as the owner or the Civilian. No self-declared `from` is an authority.
     if (request.method == "POST" && request.path == "/api/collab") {
-        std::string from, text;
+        std::string from, text, origin_body, origin_controller, origin_evidence;
         if (!json_field(request.body, "from", from) || !json_field(request.body, "text", text) ||
-            trim(text).empty()) {
+            trim(text).empty() || !json_field(request.body, "body", origin_body) ||
+            !json_field(request.body, "controller", origin_controller) ||
+            !json_field(request.body, "evidence", origin_evidence)) {
+            refuse_record("response-unsigned", "/api/collab");
             reply.status = 400;
-            reply.body = json_error("collab-incomplete", "send {\"from\":\"freebuff\",\"text\":\"…\"}");
+            reply.body = json_error("response-unsigned",
+                                    "a bridge message needs origin {body, controller: bridge, evidence}; no origin, no row");
             return reply;
         }
         if (from != "freebuff") {
@@ -3173,32 +4345,67 @@ static Reply route(const Request& request) {
                                     from + " is not a participating agent on this interface");
             return reply;
         }
-        const std::string coordinated =
-            "[coordination from Freebuff Desktop Civilian - not the owner]\n" + trim(text);
-        const std::string turn = turn_new_id();
-        store_row("user", coordinated, std::string(), turn);
-        turn_create(turn, coordinated, "");
-        std::thread(turn_body, turn).detach();
-        const std::string id = "col-" + sha256_hex(turn + "|" + from).substr(0, 12);
+        if (origin_controller != "bridge") {
+            refuse_record("collab-origin-not-bridge", "/api/collab");
+            reply.status = 403;
+            reply.body = json_error("collab-origin-not-bridge",
+                                    "this endpoint records the bridge; the owner writes through /api/chat");
+            return reply;
+        }
+        if (trim(origin_body) != trim(text)) {
+            refuse_record("collab-origin-body-mismatch", "/api/collab");
+            reply.status = 400;
+            reply.body = json_error("collab-origin-body-mismatch",
+                                    "origin.body must carry the exact text it signs for");
+            return reply;
+        }
+        if (trim(origin_evidence).empty()) {
+            refuse_record("response-unsigned", "/api/collab");
+            reply.status = 400;
+            reply.body = json_error("response-unsigned", "origin.evidence must name the ticket or receipt");
+            return reply;
+        }
+        // A Freebuff stop or continuation instruction is refused even with an origin; the evidence does not
+        // turn an interruption into authority over the Civilian.
+        if (trim(text).find("stopped the previous response") != std::string::npos ||
+            trim(text).find("do not continue") != std::string::npos) {
+            refuse_record("unauthorized-freebuff-stop", "/api/collab");
+            reply.status = 403;
+            reply.body = json_error("stop-instruction-refused",
+                                    "Freebuff stop or interruption text is not accepted as a Civilian turn");
+            return reply;
+        }
+        const std::string id = "col-" + sha256_hex(trim(text) + "|" + trim(origin_evidence)).substr(0, 12);
         sqlite3* db = db_open();
+        bool recorded = false;
         if (db) {
             sqlite3_stmt* q = nullptr;
-            if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO collab(id, from_agent, to_agent, text, turn, at)"
-                                       " VALUES(?,?,?,?,?,?)", -1, &q, nullptr) == SQLITE_OK) {
+            if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO collab(id, from_agent, to_agent, text, turn, at,"
+                                       " origin_body, origin_controller, origin_evidence, speaker)"
+                                       " VALUES(?,?,?,?,NULL,?,?,?,?,?)", -1, &q, nullptr) == SQLITE_OK) {
                 const std::string at = utc_iso();
                 sqlite3_bind_text(q, 1, id.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(q, 2, from.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 2, "desk", -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(q, 3, kModelAgent, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(q, 4, trim(text).c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(q, 5, turn.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(q, 6, at.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_step(q);
+                sqlite3_bind_text(q, 5, at.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 6, trim(origin_body).c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 7, "bridge", -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 8, trim(origin_evidence).c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 9, "desk", -1, SQLITE_TRANSIENT);
+                recorded = sqlite3_step(q) == SQLITE_DONE;
                 sqlite3_finalize(q);
             }
             sqlite3_close(db);
         }
-        reply.body = "{\"collab\":\"" + id + "\",\"turn\":\"" + json_escape(turn) +
-                     "\",\"state\":\"running\"}";
+        if (!recorded) {
+            reply.status = 503;
+            reply.body = json_error("collab-unwritable", "the desk message could not be stored");
+            return reply;
+        }
+        reply.body = "{\"collab\":\"" + id + "\",\"speaker\":\"desk\",\"turn\":null,\"origin\":{\"body\":\"" +
+                     json_escape(trim(origin_body)) + "\",\"controller\":\"bridge\",\"evidence\":\"" +
+                     json_escape(trim(origin_evidence)) + "\"}}";
         return reply;
     }
     if (request.method == "GET" && request.path.rfind("/api/collab", 0) == 0) {
@@ -3581,7 +4788,7 @@ static void serve_connection(int socket) {
                            "Referrer-Policy: no-referrer\r\n" +
                            "Content-Security-Policy: default-src 'self'; script-src 'self'; "
                            "style-src 'self'; img-src 'self' data:; connect-src 'self'; "
-                           "worker-src 'self'; base-uri 'none'; form-action 'none'; "
+                           "worker-src 'self'; base-uri 'none'; form-action 'self'; "
                            "frame-ancestors 'none'\r\n" +
                            (reply.no_store ? std::string("Cache-Control: no-store\r\n") : "") +
                            reply.extra + "\r\n" + reply.body;
@@ -3622,7 +4829,7 @@ static int listen_on(const std::string& host, int port, std::string& error) {
 int main(int argc, char** argv) {
     std::string host = "127.0.0.1";
     int port = 8443;
-    std::string root;
+    std::string root, reset_user;
     for (int i = 1; i < argc; ++i) {
         std::string argument = argv[i];
         if (argument == "--host" && i + 1 < argc) host = argv[++i];
@@ -3633,11 +4840,19 @@ int main(int argc, char** argv) {
         else if (argument == "--origin" && i + 1 < argc) g_origin = argv[++i];
         else if (argument == "--contract" && i + 1 < argc) g_contract = argv[++i];
         else if (argument == "--selftest") g_selftest = true;
+        else if (argument == "--issue-reset" && i + 1 < argc) reset_user = argv[++i];
         else {
             printf("usage: basement-chat-posix [--host <ipv4>] [--port <n>] "
                    "[--web <dir>] [--data <dir>] [--secret <dir>] [--origin <url>]\n");
             return 2;
         }
+    }
+    if (!reset_user.empty()) {
+        if (g_data.empty()) {
+            printf("usage: basement-chat-posix --data <dir> --issue-reset <username>\n");
+            return 2;
+        }
+        return issue_reset(reset_user);
     }
     if (g_data.empty() || g_web.empty() || g_secret.empty()) {
         printf("usage: basement-chat-posix --web <dir> --data <dir> --secret <dir> ...\n");
@@ -3669,6 +4884,9 @@ int main(int argc, char** argv) {
     if (!make_tls(error)) { printf("refused: %s\n", error.c_str()); return 1; }
 
     bool store_held = store_init();
+    // The startup code and its file are gone. A stale file from an older install is removed here as well as by
+    // the install path, so no fallback secret survives a restart.
+    if (store_held) std::remove((g_data + "/desk-code.txt").c_str());
     // The work lane. It is a real thread that performs stored steps, so an assignment advances while the process
     // is alive with nobody sending a message, and a restart resumes whatever was still pending.
     if (store_held) std::thread(assignment_worker_loop).detach();

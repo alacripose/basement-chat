@@ -57,3 +57,18 @@ is kept because it prints the failure if one happens.
 - The Debian host's `/root/.ssh/desktop_ed25519` public half in WSL's `/root/.ssh/authorized_keys`
   (done 2026-12-08). A key rotation has to be repeated by hand on both sides.
 - The `ONLOGON` task above, if the owner wants logon-time symmetry rather than "within a minute".
+
+## Accounts and reset
+
+The first visit to `/sign-up` creates the owner account. A password is stored only as a scrypt hash, never as
+plain text. `/sign-in` takes the username and password, `/api/signout` revokes the current session, and the
+Account button in the chat changes the password.
+
+A lost password is recovered without email. Run this as root on the Debian host:
+
+```
+/srv/basement-chat/deploy/reset-token.sh <username>
+```
+
+It prints a token once. The token works once, expires in 15 minutes, and is stored only as a hash. Enter it with
+the new password at `/reset`.

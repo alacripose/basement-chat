@@ -1,0 +1,1 @@
+{"command": "ls -l /srv/basement-chat; echo ---web---; ls -l /srv/basement-chat/web; echo ---buildsh---; cat /srv/basement-chat/build.sh; echo ---unit---; systemctl show -p ActiveEnterTimestamp -p MainPID -p User popit-basement-chat", "timeout_ms": 60000, "cwd": "/home/alacrity/popit-driver"}

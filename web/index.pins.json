@@ -15,13 +15,36 @@
   "header": {
     "title": "Basement Chat",
     "state": "loading",
-    "action": {
-      "kind": "button",
-      "id": "clear",
-      "class": "ghost popit-button surface",
-      "title": "Clear the conversation",
-      "label": "Clear"
-    }
+    "actions": [
+      {
+        "kind": "button",
+        "id": "account",
+        "class": "ghost popit-button surface",
+        "title": "Account and password",
+        "label": "Account"
+      },
+      {
+        "kind": "button",
+        "id": "signout",
+        "class": "ghost popit-button surface",
+        "title": "Sign out",
+        "label": "Sign out"
+      },
+      {
+        "kind": "button",
+        "id": "sound",
+        "class": "ghost popit-button surface",
+        "title": "One chime for every tool call",
+        "label": "Sound"
+      },
+      {
+        "kind": "button",
+        "id": "clear",
+        "class": "ghost popit-button surface",
+        "title": "Clear the conversation",
+        "label": "Clear"
+      }
+    ]
   },
   "blocks": [
     { "type": "chat-log" },

@@ -13,9 +13,13 @@ const attachment = document.getElementById('attachment');
 const attachmentImg = document.getElementById('attachment-img');
 const attachmentDrop = document.getElementById('attachment-drop');
 const soundButton = document.getElementById('sound');
+const accountButton = document.getElementById('account');
+const signoutButton = document.getElementById('signout');
 
 let busy = false;
-let queuedText = '';
+// The turn this page is following. While it is running, a new message is a steering instruction for this turn,
+// not a queued message and not a new turn.
+let activeTurn = null;
 let lastEventSeq = 0;
 // The newest tool call that has not returned. It is evidence for the state word: a call that is open is not the
 // same thing as a row the page stopped seeing change.
@@ -343,13 +347,16 @@ function downscale(file) {
       const img = new Image();
       img.onerror = function () { reject(new Error('could not decode the picture')); };
       img.onload = function () {
-        const limit = 1280;
+        // The model route answers a small picture in seconds and a 300 KB one in minutes, and
+        // sometimes with nothing at all. 1024 px at 0.75 stays legible for labels and keeps the
+        // whole request near 350 KB, which is the band the 2026-12-08 13:27 turn answered from.
+        const limit = 1024;
         const scale = Math.min(1, limit / Math.max(img.width, img.height));
         const canvas = document.createElement('canvas');
         canvas.width = Math.round(img.width * scale);
         canvas.height = Math.round(img.height * scale);
         canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL('image/jpeg', 0.82));
+        resolve(canvas.toDataURL('image/jpeg', 0.75));
       };
       img.src = String(reader.result);
     };
@@ -369,8 +376,16 @@ async function identity() {
   return data;
 }
 
+// The chat is the owner's desk, not a public post. A browser with no live session goes to the account page;
+// it is never asked for a startup code, and no sign-in markup is built here. The session cookie is the only
+// thing this page presents, and the server checks it on every read and write.
+function goSignIn() {
+  location.assign('/sign-in');
+}
+
 async function history() {
   const response = await fetch('/api/history', { cache: 'no-store' });
+  if (response.status === 401) { goSignIn(); return false; }
   if (!response.ok) throw new Error('history ' + response.status);
   const data = await readJson(response);
   log.innerHTML = '';
@@ -381,6 +396,7 @@ async function history() {
     bubble(message.role, message.content, message.at, message.model);
   }
   scroll();
+  return true;
 }
 
 // While a request is open the server is executing tools. This paints each newly stored row as it lands,
@@ -412,6 +428,36 @@ function turnId() {
 
 function sleep(ms) {
   return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
+function steerId() {
+  const bytes = new Uint8Array(9);
+  crypto.getRandomValues(bytes);
+  return 'st-' + Array.from(bytes).map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+}
+
+// The instruction is already stored on the server when this starts. The poll only reports what the turn did
+// with it: applied at a boundary, or refused with a reason. It never claims application before the row says it.
+async function followSteer(turn, id) {
+  for (let i = 0; i < 300; i++) {
+    await sleep(800);
+    try {
+      const data = await fetch('/api/turn/' + encodeURIComponent(turn) + '/steering?after=0',
+        { cache: 'no-store' }).then(readJson);
+      const row = (data.steering || []).find(function (s) { return s.steer === id; });
+      if (!row) continue;
+      if (row.state === 'applied') {
+        systemLine('Correction ' + id + ' applied at ' + new Date(row.applied_at).toLocaleTimeString() +
+          '. The same turn continues.', 'steer-applied', 'quiet');
+        return;
+      }
+      if (row.state === 'refused') {
+        systemLine('Correction ' + id + ' was refused: ' + (row.note || 'no reason was recorded'),
+          'steer-refused', 'refused');
+        return;
+      }
+    } catch (error) { /* the turn follower already reports a disconnection */ }
+  }
 }
 
 async function turnRow(id) {
@@ -483,14 +529,40 @@ async function followTurn(id) {
 async function sendText(text) {
   const clean = text.trim();
   if (!clean) return;
-  // A message sent while another turn is running is kept, not dropped. The old code returned here and the words
-  // vanished from a page that looked idle (measured 2026-12-08: a browser joined the owner's live turn and its
-  // own message was lost without a word).
+  // While a turn runs, the words are a steering instruction for that turn. They are stored by the server
+  // before this page claims anything, and the turn keeps its id. The page does not hold them in a local queue
+  // and does not send them as a new turn when the old one ends.
   if (busy) {
-    queuedText = clean;
-    input.value = '';
-    input.style.height = 'auto';
-    systemLine('A turn is still running. Your message is queued and sends when it ends.', 'turn-queued', 'quiet');
+    let target = activeTurn;
+    if (!target) {
+      try {
+        const held = await fetch('/api/turn', { cache: 'no-store' }).then(readJson);
+        if (held && held.state === 'running' && held.turn) target = held.turn;
+      } catch (error) { /* no answer; the line below states it */ }
+    }
+    if (!target) {
+      systemLine('No running turn is known to carry that correction. Your words are kept; wait for the state line.',
+        'steer-no-turn', 'refused');
+      return;
+    }
+    const id = steerId();
+    try {
+      const response = await fetch('/api/turn/' + encodeURIComponent(target) + '/steer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ steer: id, text: clean })
+      });
+      const data = await readJson(response);
+      if (!response.ok) throw new Error(data.error || data.code || ('steer ' + response.status));
+      input.value = '';
+      input.style.height = 'auto';
+      systemLine('Correction recorded for turn ' + target + ' (' + data.steer +
+        '). It is applied at the next safe boundary; this turn continues.', 'steer-recorded', 'quiet');
+      followSteer(target, data.steer).catch(function () {});
+    } catch (error) {
+      systemLine('The correction was not recorded: ' + error.message + '. Your words are kept — send again.',
+        'steer-refused');
+    }
     return;
   }
   const picture = pendingImage;
@@ -504,6 +576,7 @@ async function sendText(text) {
   let delivered = false;
   let streamCut = false;
   const turn = turnId();
+  activeTurn = turn;
   const watching = setInterval(function () { paintEvents(turn).catch(function () {}); }, 900);
   try {
     const body = { text: clean, turn: turn };
@@ -548,12 +621,8 @@ async function sendText(text) {
       if (streamCut) systemLine('The stream ended early; that is the text that arrived.', 'stream-cut', 'quiet');
     }
     setBusy(false);
+    if (activeTurn === turn) activeTurn = null;
     input.focus();
-    if (queuedText) {
-      const next = queuedText;
-      queuedText = '';
-      setTimeout(function () { sendText(next); }, 0);
-    }
   }
 }
 
@@ -563,6 +632,7 @@ async function resumeTurn() {
   let row = null;
   try { row = await fetch('/api/turn', { cache: 'no-store' }).then(readJson); } catch (error) { return; }
   if (!row || row.state !== 'running' || !row.turn) return;
+  activeTurn = row.turn;
   setBusy(true);
   const answer = await followTurn(row.turn);
   if (answer.state === 'done') {
@@ -581,11 +651,7 @@ async function resumeTurn() {
     }
   }
   setBusy(false);
-  if (queuedText) {
-    const next = queuedText;
-    queuedText = '';
-    setTimeout(function () { sendText(next); }, 0);
-  }
+  if (activeTurn === row.turn) activeTurn = null;
 }
 
 // The browser only allows sound after one gesture. This is that gesture, and the choice is kept on the device.
@@ -650,6 +716,89 @@ clear.addEventListener('click', async function () {
   if (response.ok) { await history(); stateLine.textContent = modelName || 'ready'; }
 });
 
+// Account controls live in the app, not on a help page: the owner changes the password and signs out here.
+function accountPanel() {
+  if (document.getElementById('account-panel')) return;
+  const card = el('article', 'msg system surface account');
+  card.id = 'account-panel';
+  card.dataset.contour = 'card';
+  const body = el('div', 'body');
+  body.appendChild(el('strong', null, 'Account'));
+  body.appendChild(el('p', null, 'Change the password for this account.'));
+  const current = el('input');
+  current.type = 'password';
+  current.placeholder = 'Current password';
+  current.autocomplete = 'current-password';
+  const next = el('input');
+  next.type = 'password';
+  next.placeholder = 'New password (10+ characters)';
+  next.autocomplete = 'new-password';
+  const again = el('input');
+  again.type = 'password';
+  again.placeholder = 'Confirm new password';
+  again.autocomplete = 'new-password';
+  const save = el('button', 'popit-button surface', 'Change password');
+  save.type = 'button';
+  const close = el('button', 'ghost popit-button surface', 'Close');
+  close.type = 'button';
+  const note = el('p', 'stamp', '');
+  save.dataset.contour = 'card';
+  close.dataset.contour = 'card';
+  function wrap(input) {
+    const box = el('div', 'field surface');
+    box.dataset.contour = 'card';
+    box.appendChild(input);
+    return box;
+  }
+  body.appendChild(wrap(current));
+  body.appendChild(wrap(next));
+  body.appendChild(wrap(again));
+  body.appendChild(save);
+  body.appendChild(close);
+  body.appendChild(note);
+  card.appendChild(body);
+  log.appendChild(card);
+  scroll();
+  current.focus();
+  close.addEventListener('click', function () { card.remove(); });
+  save.addEventListener('click', async function () {
+    if (next.value !== again.value) {
+      note.textContent = 'The new passwords do not match.';
+      return;
+    }
+    save.disabled = true;
+    try {
+      const response = await fetch('/api/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current: current.value, new: next.value })
+      });
+      if (response.status === 401) { goSignIn(); return; }
+      const data = await readJson(response);
+      if (!response.ok) throw new Error(data.detail || data.error || ('password ' + response.status));
+      current.value = '';
+      next.value = '';
+      again.value = '';
+      note.textContent = 'Password changed. Other sessions are signed out.';
+    } catch (error) {
+      note.textContent = 'Password not changed: ' + error.message;
+    } finally {
+      save.disabled = false;
+    }
+  });
+}
+
+if (accountButton) accountButton.addEventListener('click', accountPanel);
+if (signoutButton) signoutButton.addEventListener('click', async function () {
+  signoutButton.disabled = true;
+  try {
+    await fetch('/api/signout', { method: 'POST' });
+  } catch (error) {
+    // The redirect below is the point: the server has already had its chance to revoke the row.
+  }
+  location.assign('/sign-in');
+});
+
 // Every boot call is bounded: a fetch that never answers left the header saying "connecting" with
 // nothing to act on, which reads as a dead app rather than a refused one.
 function soon(promise, ms, what) {
@@ -672,7 +821,8 @@ async function boot() {
     const health = await soon(fetch('/health', { cache: 'no-store' }).then(readJson), 8000, 'health');
     modelName = health.model || '';
     stateLine.textContent = 'reading history';
-    await soon(history(), 8000, 'history');
+    const loaded = await soon(history(), 8000, 'history');
+    if (loaded === false) return;
     // The label names the model the token asks for. A missing key is only ever stated after the server refuses
     // a send for that reason: a health flag read once at boot is not evidence, and painting "no model key" from
     // it told the owner his key was gone while every request was working.
